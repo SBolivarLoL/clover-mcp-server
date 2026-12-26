@@ -8,6 +8,7 @@ import pytest
 import respx
 
 from clover_mcp.client import CloverClient
+from clover_mcp.errors import CloverAPIError
 from clover_mcp.tools.reporting import (
     get_sales_by_employee,
     get_sales_by_hour,
@@ -241,3 +242,80 @@ async def test_get_sales_by_hour_defaults_to_today(
     result = await get_sales_by_hour(client)
 
     assert result["by_hour"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report", [get_sales_by_employee, get_tips_by_employee, get_sales_by_hour])
+async def test_reports_release_earlier_payments(
+    client: CloverClient, mock_http: respx.Router, monkeypatch: pytest.MonkeyPatch, report
+) -> None:
+    """The first raw payment should be collectible before pagination completes."""
+    import gc
+    import weakref
+
+    class Payment(dict):
+        pass
+
+    async def payments(path, **params):
+        assert path == "/payments"
+        assert "result=SUCCESS" in params["filter"]
+        first = Payment(PAYMENT_HOUR_10, employee={"id": "EMP1"}, tipAmount=30)
+        reference = weakref.ref(first)
+        yield first
+        del first
+        yield PAYMENT_HOUR_15
+        gc.collect()
+        assert reference() is None
+
+    mock_http.get(_p("")).mock(return_value=httpx.Response(200, json=MERCHANT_PAYLOAD))
+    mock_http.get(_p("/employees")).mock(return_value=httpx.Response(200, json=EMPLOYEES_PAYLOAD))
+    monkeypatch.setattr(client, "iterate", payments)
+    if report is get_sales_by_hour:
+        result = await report(client, date="2024-01-15")
+        assert [row["hour"] for row in result["by_hour"]] == [10, 15]
+    else:
+        result = await report(client, date_from="2024-01-15", date_to="2024-01-15")
+        assert result["payment_count"] == 2
+        assert {row["employee_id"] for row in result["by_employee"]} == {"EMP1", "unassigned"}
+
+
+@pytest.mark.asyncio
+async def test_sales_by_employee_combines_windows_and_refuses_partial_data(
+    client: CloverClient, mock_http: respx.Router
+) -> None:
+    mock_http.get(_p("")).mock(return_value=httpx.Response(200, json=MERCHANT_PAYLOAD))
+    mock_http.get(_p("/employees")).mock(return_value=httpx.Response(200, json=EMPLOYEES_PAYLOAD))
+    payments = mock_http.get(_p("/payments")).mock(
+        side_effect=[
+            httpx.Response(200, json={"elements": [PAYMENT_EMP1]}),
+            httpx.Response(200, json={"elements": [dict(PAYMENT_EMP1, id="PAY4")]}),
+            httpx.Response(200, json={"elements": [PAYMENT_EMP1]}),
+            httpx.Response(403, json={"message": "permission denied"}),
+        ]
+    )
+    result = await get_sales_by_employee(client, "2024-01-01", "2024-04-01")
+    assert payments.call_count == 2
+    assert result["payment_count"] == 2
+    assert result["by_employee"][0]["gross_sales"]["amount"] == 2000
+    with pytest.raises(CloverAPIError):
+        await get_sales_by_employee(client, "2024-01-01", "2024-04-01")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report", [get_sales_by_employee, get_tips_by_employee, get_sales_by_hour])
+async def test_reports_refuse_a_partial_page_sequence(
+    client: CloverClient, mock_http: respx.Router, report
+) -> None:
+    mock_http.get(_p("")).mock(return_value=httpx.Response(200, json=MERCHANT_PAYLOAD))
+    payments = mock_http.get(_p("/payments")).mock(
+        side_effect=[
+            httpx.Response(200, json={"elements": [PAYMENT_HOUR_10] * 100}),
+            httpx.Response(403, json={"message": "permission denied"}),
+        ]
+    )
+    with pytest.raises(CloverAPIError):
+        if report is get_sales_by_hour:
+            await report(client, date="2024-01-15")
+        else:
+            await report(client, date_from="2024-01-15", date_to="2024-01-15")
+    assert payments.call_count == 2

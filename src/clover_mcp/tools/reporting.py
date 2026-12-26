@@ -17,6 +17,7 @@ and windowing pattern.
 from __future__ import annotations
 
 import contextlib
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -382,8 +383,8 @@ async def _employee_names(client: CloverClient) -> tuple[dict[str, str | None], 
     return names, None
 
 
-def _group_by_employee(
-    payments: list[dict[str, Any]], amount_key: str
+async def _group_by_employee(
+    payments: AsyncIterator[dict[str, Any]], amount_key: str
 ) -> dict[str, tuple[int, int]]:
     """Group raw payments by employee.id, summing `amount_key` per group.
 
@@ -391,7 +392,7 @@ def _group_by_employee(
     are grouped under "unassigned".
     """
     groups: dict[str, list[int]] = {}
-    for raw in payments:
+    async for raw in payments:
         employee = raw.get("employee")
         employee_id = employee.get("id") if isinstance(employee, dict) else None
         key = employee_id or "unassigned"
@@ -401,11 +402,10 @@ def _group_by_employee(
     return {key: (total, count) for key, (total, count) in groups.items()}
 
 
-async def _collect_success_payments(
+async def _success_payments(
     client: CloverClient, d_from: date, d_to: date
-) -> list[dict[str, Any]]:
-    """Collect raw result=SUCCESS payments across 90-day windowed chunks."""
-    payments: list[dict[str, Any]] = []
+) -> AsyncIterator[dict[str, Any]]:
+    """Stream successful payments across windows without retaining earlier pages."""
     for chunk_start, chunk_end in split_window(d_from, d_to):
         ts_from = date_to_ms(chunk_start, end_of_day=False)
         ts_to = date_to_ms(chunk_end, end_of_day=True)
@@ -417,8 +417,7 @@ async def _collect_success_payments(
             ],
         }
         async for raw in client.iterate("/payments", limit=100, **params):
-            payments.append(raw)
-    return payments
+            yield raw
 
 
 async def get_sales_by_employee(
@@ -444,8 +443,7 @@ async def get_sales_by_employee(
     currency = await client.merchant_currency()
     timezone = await client.merchant_timezone()
 
-    payments = await _collect_success_payments(client, d_from, d_to)
-    grouped = _group_by_employee(payments, "amount")
+    grouped = await _group_by_employee(_success_payments(client, d_from, d_to), "amount")
     names, note = await _employee_names(client)
 
     ranked = sorted(grouped.items(), key=lambda kv: kv[1][0], reverse=True)
@@ -463,7 +461,7 @@ async def get_sales_by_employee(
         "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "timezone": timezone},
         "currency": currency,
         "by_employee": by_employee,
-        "payment_count": len(payments),
+        "payment_count": sum(count for _, count in grouped.values()),
     }
     if note:
         result["note"] = note
@@ -493,8 +491,7 @@ async def get_tips_by_employee(
     currency = await client.merchant_currency()
     timezone = await client.merchant_timezone()
 
-    payments = await _collect_success_payments(client, d_from, d_to)
-    grouped = _group_by_employee(payments, "tipAmount")
+    grouped = await _group_by_employee(_success_payments(client, d_from, d_to), "tipAmount")
     names, note = await _employee_names(client)
 
     ranked = sorted(grouped.items(), key=lambda kv: kv[1][0], reverse=True)
@@ -514,7 +511,7 @@ async def get_tips_by_employee(
         "currency": currency,
         "by_employee": by_employee,
         "total_tips": _money(total_tips, currency),
-        "payment_count": len(payments),
+        "payment_count": sum(count for _, count in grouped.values()),
     }
     if note:
         result["note"] = note
@@ -552,10 +549,8 @@ async def get_sales_by_hour(
     # falls entirely inside [d-1, d+1] UTC. We then keep only payments whose
     # LOCAL date is d, so evening-local sales (which land on the next UTC day)
     # are counted and early-UTC sales from the prior local day are excluded.
-    payments = await _collect_success_payments(client, d - timedelta(days=1), d + timedelta(days=1))
-
     buckets: dict[int, list[int]] = {}
-    for raw in payments:
+    async for raw in _success_payments(client, d - timedelta(days=1), d + timedelta(days=1)):
         created_ms = raw.get("createdTime", 0)
         local_dt = datetime.fromtimestamp(created_ms / 1000, tz=tz)
         if local_dt.date() != d:
