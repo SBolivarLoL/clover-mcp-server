@@ -34,10 +34,14 @@ def _show(label: str, value: Any) -> None:
 
 async def main() -> None:
     config = load_config()
-    client = CloverClient(config)
-    env = "SANDBOX" if config.sandbox else "PRODUCTION"
-    print(f"clover-mcp demo — talking to a Clover {env} merchant, in plain tool calls.\n")
+    if not config.sandbox or config.multi_merchant:
+        raise SystemExit("The demo requires a single sandbox merchant. Set CLOVER_SANDBOX=true.")
+    async with CloverClient(config) as client:
+        await _run_demo(client)
 
+
+async def _run_demo(client: CloverClient) -> None:
+    print("clover-mcp demo — using the configured Clover sandbox merchant.\n")
     _say("1. Who am I connected to?", "get_merchant_info")
     merchant = await M.get_merchant_info(client)
     _show(
@@ -56,7 +60,13 @@ async def main() -> None:
         "sales",
         {
             k: summary.get(k)
-            for k in ("gross_sales", "net_sales", "refund_amount", "tip_amount", "tax_amount")
+            for k in (
+                "gross_sales",
+                "net_sales",
+                "refund_amount",
+                "tips_collected",
+                "tax_collected",
+            )
         },
     )
 
@@ -70,14 +80,8 @@ async def main() -> None:
     _show("items", [{"name": it.get("name"), "price": it.get("price")} for it in catalog[:5]])
 
     _say("5. Look up a customer", "search_customers — note: card data is never returned")
-    customers = await C.search_customers(client, limit=3)
-    _show(
-        "customers",
-        [
-            {"name": f"{c.get('firstName')} {c.get('lastName')}", "has_cards_field": "cards" in c}
-            for c in customers.get("customers", [])[:3]
-        ],
-    )
+    customers = await C.search_customers(client, limit=3, fields=["id"])
+    _show("customers", {"returned": customers["count"]})
 
     _say(
         "6. Change a price — safely", "set_item_price_cents(dry_run=True) — previews, never writes"
@@ -101,7 +105,6 @@ async def main() -> None:
     )
     print("    Card numbers, employee PINs, and bank/account numbers are never returned.")
 
-    await client.close()
     print(
         "\n\033[1mDemo complete.\033[0m Reads were live; the price change was a dry-run preview — nothing was mutated."
     )

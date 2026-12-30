@@ -17,16 +17,17 @@ and windowing pattern.
 from __future__ import annotations
 
 import contextlib
+import heapq
 from collections.abc import AsyncIterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from clover_mcp.client import CloverClient
+from clover_mcp.client import CloverClient, gather_reads, page_elements
 from clover_mcp.errors import CloverAPIError
 from clover_mcp.formatting import format_money
-from clover_mcp.shaping import project, shape_credit, shape_payment, shape_refund
-from clover_mcp.windowing import date_to_ms, split_window
+from clover_mcp.shaping import project, shape_credit, shape_employee, shape_payment, shape_refund
+from clover_mcp.windowing import date_bounds, date_to_ms, parse_date, split_window
 
 if TYPE_CHECKING:
     from fastmcp import Context
@@ -44,22 +45,33 @@ async def _log(ctx: Context | None, message: str) -> None:
         await ctx.info(message)
 
 
-def _today_utc() -> date:
-    return datetime.now(tz=UTC).date()
-
-
-def _parse_date(value: str, param_name: str) -> date:
-    """Parse an ISO-8601 date string (YYYY-MM-DD); raise ValueError with context."""
-    try:
-        return date.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(
-            f"{param_name} must be an ISO-8601 date (YYYY-MM-DD), got {value!r}"
-        ) from exc
-
-
 def _money(cents: int, currency: str) -> dict[str, Any]:
     return {"amount": cents, "formatted": format_money(cents, currency)}
+
+
+def _cents(raw: dict[str, Any], field: str = "amount") -> int:
+    value = raw.get(field)
+    if value is None and field in ("tipAmount", "taxAmount"):
+        return 0
+    if type(value) is not int:
+        raise ValueError(
+            f"Missing or invalid {field} in Clover data. Refusing an unreliable total."
+        )
+    return value
+
+
+async def _payment_rows(
+    client: CloverClient, start_ms: int, end_ms: int, *, limit: int = 100
+) -> AsyncIterator[dict[str, Any]]:
+    filters = [f"createdTime>={start_ms}", f"createdTime<={end_ms}", "result=SUCCESS"]
+    async for row in client.iterate("/payments", limit=limit, filter=filters):
+        result = row.get("result")
+        if not isinstance(result, str) or not result.strip():
+            raise ValueError("Missing payment result. Cannot verify successful sales.")
+        if not isinstance(row.get("voided", False), bool):
+            raise ValueError("Invalid payment void status. Cannot verify successful sales.")
+        if result == "SUCCESS" and not row.get("voided"):
+            yield row
 
 
 async def get_sales_summary(
@@ -67,6 +79,8 @@ async def get_sales_summary(
     date_from: str | None = None,
     date_to: str | None = None,
     ctx: Context | None = None,
+    *,
+    refund_sample_limit: int = 0,
 ) -> dict[str, Any]:
     """Return an aggregated sales summary for the given date window.
 
@@ -92,12 +106,7 @@ async def get_sales_summary(
     Requires PAYMENTS_R (covers payments and refunds).
     This tool does NOT support payment capture, refund, or void actions.
     """
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     currency = await client.merchant_currency()
     timezone = await client.merchant_timezone()
@@ -112,72 +121,61 @@ async def get_sales_summary(
     has_offline = False
     by_tender: dict[str, int] = {}
 
-    # Collect all SUCCESS payments across windowed chunks
-    chunks = list(split_window(d_from, d_to))
-    if len(chunks) > 1:
-        await _log(ctx, f"Aggregating sales over {len(chunks)} 90-day windows…")
-    for i, (chunk_start, chunk_end) in enumerate(chunks, 1):
+    refund_sample: list[dict[str, Any]] = []
+    chunks = split_window(d_from, d_to)
+
+    async def payments() -> None:
+        nonlocal gross_cents, tip_cents, tax_cents, payment_count, has_offline
         if len(chunks) > 1:
-            await _log(ctx, f"Window {i}/{len(chunks)}: {chunk_start} → {chunk_end}")
-        ts_from = date_to_ms(chunk_start, end_of_day=False)
-        ts_to = date_to_ms(chunk_end, end_of_day=True)
+            await _log(ctx, f"Aggregating sales over {len(chunks)} 90-day windows…")
+        for i, (start, end) in enumerate(chunks, 1):
+            if len(chunks) > 1:
+                await _log(ctx, f"Window {i}/{len(chunks)}: {start} → {end}")
+            async for raw in _payment_rows(client, date_to_ms(start), date_to_ms(end, True)):
+                amount = _cents(raw)
+                gross_cents += amount
+                tip_cents += _cents(raw, "tipAmount")
+                tax_cents += _cents(raw, "taxAmount")
+                payment_count += 1
+                has_offline |= bool(raw.get("offline"))
+                tender = raw.get("tender")
+                label = (
+                    (tender.get("label") or tender.get("id")) if isinstance(tender, dict) else None
+                )
+                if not isinstance(label, str) or not label:
+                    label = "UNKNOWN"
+                by_tender[label] = by_tender.get(label, 0) + amount
 
-        params: dict[str, Any] = {
-            "filter": [
-                f"createdTime>={ts_from}",
-                f"createdTime<={ts_to}",
-                "result=SUCCESS",
-            ],
-        }
-
-        async for raw in client.iterate("/payments", limit=100, **params):
-            # Counts only SUCCESS payments — FAIL/AUTH/PRE_AUTH excluded by filter
-            gross_cents += raw.get("amount", 0)
-            tip_cents += raw.get("tipAmount", 0)
-            tax_cents += raw.get("taxAmount", 0)
-            payment_count += 1
-
-            if raw.get("offline"):
-                has_offline = True
-
-            tender_label = "UNKNOWN"
-            if isinstance(raw.get("tender"), dict):
-                tender_label = raw["tender"].get("label") or raw["tender"].get("id") or "UNKNOWN"
-            by_tender[tender_label] = by_tender.get(tender_label, 0) + raw.get("amount", 0)
-
-    # Collect voided payments in the same windows
-    for chunk_start, chunk_end in split_window(d_from, d_to):
-        ts_from = date_to_ms(chunk_start, end_of_day=False)
-        ts_to = date_to_ms(chunk_end, end_of_day=True)
-
-        void_params: dict[str, Any] = {
-            "filter": [
-                f"createdTime>={ts_from}",
-                f"createdTime<={ts_to}",
+    async def voids() -> None:
+        nonlocal void_count
+        for start, end in chunks:
+            filters = [
+                f"createdTime>={date_to_ms(start)}",
+                f"createdTime<={date_to_ms(end, True)}",
                 "voided=true",
-            ],
-        }
+            ]
+            async for raw in client.iterate("/payments", limit=100, filter=filters):
+                # Clover can omit an optional flag on a filtered response.
+                # Reject malformed flags instead of counting e.g. the string "false".
+                voided = raw.get("voided", True)
+                if not isinstance(voided, bool):
+                    raise ValueError("Invalid payment void status. Cannot verify void count.")
+                if voided:
+                    void_count += 1
 
-        async for _ in client.iterate("/payments", limit=100, **void_params):
-            void_count += 1
+    async def refunds() -> None:
+        nonlocal refund_count, refund_cents
+        for start, end in chunks:
+            filters = [f"createdTime>={date_to_ms(start)}", f"createdTime<={date_to_ms(end, True)}"]
+            async for raw in client.iterate("/refunds", limit=100, filter=filters):
+                refund_count += 1
+                refund_cents += _cents(raw)
+                if len(refund_sample) < refund_sample_limit:
+                    refund_sample.append(shape_refund(raw))
 
-    # Refunds — the dedicated /refunds endpoint is authoritative. Clover refunds
-    # are separate objects with a positive `amount` (cents), not negative-amount
-    # payments. Covered by PAYMENTS_R.
-    for chunk_start, chunk_end in split_window(d_from, d_to):
-        ts_from = date_to_ms(chunk_start, end_of_day=False)
-        ts_to = date_to_ms(chunk_end, end_of_day=True)
-
-        refund_params: dict[str, Any] = {
-            "filter": [
-                f"createdTime>={ts_from}",
-                f"createdTime<={ts_to}",
-            ],
-        }
-
-        async for raw in client.iterate("/refunds", limit=100, **refund_params):
-            refund_count += 1
-            refund_cents += raw.get("amount", 0)  # positive cents
+    # Three independent streams. Each walks its own pages sequentially and only
+    # holds one page. A failed stream cancels the others and no totals escape.
+    await gather_reads(payments(), voids(), refunds())
 
     net_cents = gross_cents - refund_cents
 
@@ -190,6 +188,7 @@ async def get_sales_summary(
             "from": d_from.isoformat(),
             "to": d_to.isoformat(),
             "timezone": timezone,
+            "filter_timezone": "UTC",
         },
         "currency": currency,
         "gross_sales": _money(gross_cents, currency),
@@ -204,6 +203,8 @@ async def get_sales_summary(
         "by_tender": by_tender_fmt,
     }
 
+    if refund_sample_limit:
+        result["refund_sample"] = refund_sample
     if has_offline:
         result["note"] = "includes offline payments pending sync"
 
@@ -225,14 +226,10 @@ async def get_top_items(
 
     Requires ORDERS_R.
     """
-    if top_n < 1 or top_n > 100:
+    if not 1 <= top_n <= 100:
         raise ValueError("top_n must be between 1 and 100")
 
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     currency = await client.merchant_currency()
 
@@ -245,24 +242,29 @@ async def get_top_items(
             "filter": [f"createdTime>={ts_from}", f"createdTime<={ts_to}"],
         }
         async for order in client.iterate("/orders", limit=100, expand="lineItems", **params):
-            line_items = order.get("lineItems", {})
-            elements = line_items.get("elements", []) if isinstance(line_items, dict) else []
-            for li in elements:
-                if not isinstance(li, dict) or li.get("refunded"):
+            if order.get("state") in ("open", "refunded", "voided", "cancelled"):
+                continue
+            line_items = order.get("lineItems", {"elements": []})
+            if not isinstance(line_items, dict):
+                raise ValueError("Invalid order line items. Cannot verify sales by item.")
+            for li in page_elements(line_items):
+                if li.get("refunded") or li.get("exchanged") or li.get("isRevenue") is False:
                     continue
-                name = li.get("name") or "(unnamed)"
+                name = li.get("name")
+                if not isinstance(name, str) or not name:
+                    name = "(unnamed)"
                 entry = tally.setdefault(name, [0, 0])
                 entry[0] += 1
-                entry[1] += li.get("price", 0) or 0
+                entry[1] += _cents(li, "price")
 
-    ranked = sorted(tally.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)[:top_n]
+    ranked = heapq.nlargest(top_n, tally.items(), key=lambda kv: (kv[1][0], kv[1][1]))
     items = [
         {"name": name, "units_sold": units, "revenue": _money(rev, currency)}
         for name, (units, rev) in ranked
     ]
 
     return {
-        "window": {"from": d_from.isoformat(), "to": d_to.isoformat()},
+        "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "filter_timezone": "UTC"},
         "currency": currency,
         "items": items,
         "count": len(items),
@@ -291,12 +293,7 @@ async def list_payments(
     if limit < 1 or limit > 200:
         raise ValueError("limit must be between 1 and 200")
 
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     results: list[dict[str, Any]] = []
 
@@ -306,16 +303,8 @@ async def list_payments(
         ts_from = date_to_ms(chunk_start, end_of_day=False)
         ts_to = date_to_ms(chunk_end, end_of_day=True)
 
-        params: dict[str, Any] = {
-            "filter": [
-                f"createdTime>={ts_from}",
-                f"createdTime<={ts_to}",
-                "result=SUCCESS",
-            ],
-        }
-
         chunk_limit = min(100, limit - len(results))
-        async for raw in client.iterate("/payments", limit=chunk_limit, **params):
+        async for raw in _payment_rows(client, ts_from, ts_to, limit=chunk_limit):
             results.append(shape_payment(raw))
             if len(results) >= limit:
                 break
@@ -342,12 +331,7 @@ async def list_refunds(
     if limit < 1 or limit > 200:
         raise ValueError("limit must be between 1 and 200")
 
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     results: list[dict[str, Any]] = []
 
@@ -370,16 +354,27 @@ async def list_refunds(
     return results
 
 
-async def _employee_names(client: CloverClient) -> tuple[dict[str, str | None], str | None]:
-    """Best-effort {employee_id: name} map. Degrades to an empty map (names
-    reported as None) with a note if EMPLOYEES_R hasn't been granted."""
-    from clover_mcp.tools.employees import list_employees
-
+async def _employee_names(
+    client: CloverClient, employee_ids: set[str]
+) -> tuple[dict[str, str | None], str | None]:
+    """Read only as much of the directory as needed to name the attributed sales."""
+    pending = employee_ids - {"unassigned"}
+    names: dict[str, str | None] = {}
+    if not pending:
+        return names, None
     try:
-        body = await list_employees(client)
-    except CloverAPIError:
-        return {}, "employee names unavailable (EMPLOYEES_R not granted)"
-    names = {emp["id"]: emp.get("name") for emp in body["employees"]}
+        async for raw in client.iterate("/employees", limit=100):
+            employee = shape_employee(raw)
+            key = employee.get("id")
+            if isinstance(key, str) and key in pending:
+                names[key] = employee.get("name")
+                pending.remove(key)
+                if not pending:
+                    break
+    except CloverAPIError as exc:
+        if exc.status_code == 403:
+            return names, "employee names unavailable (EMPLOYEES_R not granted)"
+        raise
     return names, None
 
 
@@ -395,9 +390,9 @@ async def _group_by_employee(
     async for raw in payments:
         employee = raw.get("employee")
         employee_id = employee.get("id") if isinstance(employee, dict) else None
-        key = employee_id or "unassigned"
+        key = employee_id if isinstance(employee_id, str) and employee_id else "unassigned"
         entry = groups.setdefault(key, [0, 0])
-        entry[0] += raw.get(amount_key, 0)
+        entry[0] += _cents(raw, amount_key)
         entry[1] += 1
     return {key: (total, count) for key, (total, count) in groups.items()}
 
@@ -409,14 +404,7 @@ async def _success_payments(
     for chunk_start, chunk_end in split_window(d_from, d_to):
         ts_from = date_to_ms(chunk_start, end_of_day=False)
         ts_to = date_to_ms(chunk_end, end_of_day=True)
-        params: dict[str, Any] = {
-            "filter": [
-                f"createdTime>={ts_from}",
-                f"createdTime<={ts_to}",
-                "result=SUCCESS",
-            ],
-        }
-        async for raw in client.iterate("/payments", limit=100, **params):
+        async for raw in _payment_rows(client, ts_from, ts_to):
             yield raw
 
 
@@ -434,17 +422,13 @@ async def get_sales_by_employee(
 
     Requires PAYMENTS_R.
     """
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     currency = await client.merchant_currency()
     timezone = await client.merchant_timezone()
 
     grouped = await _group_by_employee(_success_payments(client, d_from, d_to), "amount")
-    names, note = await _employee_names(client)
+    names, note = await _employee_names(client, set(grouped))
 
     ranked = sorted(grouped.items(), key=lambda kv: kv[1][0], reverse=True)
     by_employee = [
@@ -458,7 +442,12 @@ async def get_sales_by_employee(
     ]
 
     result: dict[str, Any] = {
-        "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "timezone": timezone},
+        "window": {
+            "from": d_from.isoformat(),
+            "to": d_to.isoformat(),
+            "timezone": timezone,
+            "filter_timezone": "UTC",
+        },
         "currency": currency,
         "by_employee": by_employee,
         "payment_count": sum(count for _, count in grouped.values()),
@@ -482,17 +471,13 @@ async def get_tips_by_employee(
 
     Requires PAYMENTS_R.
     """
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     currency = await client.merchant_currency()
     timezone = await client.merchant_timezone()
 
     grouped = await _group_by_employee(_success_payments(client, d_from, d_to), "tipAmount")
-    names, note = await _employee_names(client)
+    names, note = await _employee_names(client, set(grouped))
 
     ranked = sorted(grouped.items(), key=lambda kv: kv[1][0], reverse=True)
     by_employee = [
@@ -507,7 +492,12 @@ async def get_tips_by_employee(
     total_tips = sum(total for total, _count in grouped.values())
 
     result: dict[str, Any] = {
-        "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "timezone": timezone},
+        "window": {
+            "from": d_from.isoformat(),
+            "to": d_to.isoformat(),
+            "timezone": timezone,
+            "filter_timezone": "UTC",
+        },
         "currency": currency,
         "by_employee": by_employee,
         "total_tips": _money(total_tips, currency),
@@ -524,39 +514,44 @@ async def get_sales_by_hour(
 ) -> dict[str, Any]:
     """Return gross sales bucketed by local hour-of-day for a single day.
 
-    Defaults to today (UTC). Only result=SUCCESS payments are counted. Hours
+    Defaults to the merchant’s local day. Only result=SUCCESS payments are counted. Hours
     are bucketed in the merchant's local timezone; if the merchant timezone is
     missing or invalid, buckets fall back to UTC and a note is added. Only
     hours with at least one payment are included.
 
     Requires PAYMENTS_R.
     """
-    d = _parse_date(date, "date") if date else _today_utc()
-
+    requested = parse_date(date, "date") if date is not None else None
     currency = await client.merchant_currency()
-    tz_name = await client.merchant_timezone()
-
+    tz_name = (await client.get_merchant_info()).get("timezone")
     note: str | None = None
+    tz: tzinfo
     try:
-        tz = ZoneInfo(tz_name) if tz_name else ZoneInfo("UTC")
-        if not tz_name:
-            note = "merchant timezone unavailable — hour buckets are in UTC"
+        if not isinstance(tz_name, str) or not tz_name:
+            raise ValueError("missing timezone")
+        tz = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError):
-        tz = ZoneInfo("UTC")
+        tz = UTC
         note = "merchant timezone unavailable — hour buckets are in UTC"
 
-    # Fetch a UTC window padded ±1 day: the local day for any timezone offset
-    # falls entirely inside [d-1, d+1] UTC. We then keep only payments whose
-    # LOCAL date is d, so evening-local sales (which land on the next UTC day)
-    # are counted and early-UTC sales from the prior local day are excluded.
+    # Construct successive *local* midnights. The UTC interval can have 23 or
+    # 25 hours. Take one millisecond off the exclusive end for Clover's <= filter.
+    d = requested or datetime.now(tz).date()
+    if (d.year, d.month, d.day) in ((1, 1, 1), (9999, 12, 31)):
+        raise ValueError("Use a date whose local day fits within the supported UTC range.")
+    start = datetime.combine(d, time.min, tz)
+    start_ms = int(start.timestamp()) * 1000
+    end_ms = int((start + timedelta(days=1)).timestamp()) * 1000 - 1
     buckets: dict[int, list[int]] = {}
-    async for raw in _success_payments(client, d - timedelta(days=1), d + timedelta(days=1)):
-        created_ms = raw.get("createdTime", 0)
+    async for raw in _payment_rows(client, start_ms, end_ms):
+        created_ms = raw.get("createdTime")
+        if type(created_ms) is not int:
+            raise ValueError("Missing or invalid payment time. Cannot calculate hourly sales.")
         local_dt = datetime.fromtimestamp(created_ms / 1000, tz=tz)
         if local_dt.date() != d:
             continue
         entry = buckets.setdefault(local_dt.hour, [0, 0])
-        entry[0] += raw.get("amount", 0)
+        entry[0] += _cents(raw)
         entry[1] += 1
 
     by_hour = [

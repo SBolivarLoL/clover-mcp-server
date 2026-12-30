@@ -2,27 +2,27 @@
 
 from __future__ import annotations
 
-import sys
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastmcp import Context, FastMCP
+from fastmcp.server.auth import TokenVerifier
+from fastmcp.server.dependencies import get_context
+from fastmcp.server.http import StarletteWithLifespan
 from mcp.types import ToolAnnotations
 
+from clover_mcp import __version__
 from clover_mcp.client import CloverClient
 from clover_mcp.config import Config, load_config
-from clover_mcp.errors import CloverAPIError
 from clover_mcp.prompts import register_prompts
-from clover_mcp.remote import (
-    auth_context,
-    build_auth_provider,
-    load_tenants,
-    request_tenant_key,
-    tenant_config,
-)
+from clover_mcp.remote import auth_context, build_auth_provider
 from clover_mcp.resources import register_resources
+from clover_mcp.runtime import Runtime, check_permissions
 from clover_mcp.tools.ai import detect_sales_anomalies as _detect_sales_anomalies
 from clover_mcp.tools.ai import draft_customer_message as _draft_customer_message
 from clover_mcp.tools.ai import inventory_reorder_suggestions as _inventory_reorder_suggestions
@@ -80,42 +80,105 @@ from clover_mcp.tools.reporting import list_payments as _list_payments
 from clover_mcp.tools.reporting import list_refunds as _list_refunds
 
 
-@asynccontextmanager
-async def _lifespan(_server: FastMCP) -> AsyncIterator[None]:
-    """Run the startup permission self-check before the server serves tools."""
-    await _check_permissions()
-    yield
+class _StdioOnly(TokenVerifier):
+    """Block accidental HTTP exposure via a launcher overriding the transport."""
+
+    async def verify_token(self, token: str) -> None:
+        return None
 
 
 def _boot_config() -> Config | None:
-    """Load config at import for the auth provider. Returns None if the env isn't
-    configured (e.g. during tests / CI) so importing the server never requires a
-    full environment — auth is simply absent in that case."""
+    """Permit schema inspection without credentials. Never downgrade an HTTP boot."""
     try:
         return load_config()
-    except Exception:
+    except RuntimeError:
+        if os.getenv("CLOVER_TRANSPORT", "stdio").strip().lower() != "stdio" or os.getenv(
+            "CLOVER_MANAGED_AUTH"
+        ):
+            raise
         return None
+
+
+def _get_config() -> Config:
+    return _BOOT_CONFIG or load_config()
+
+
+@asynccontextmanager
+async def _lifespan(
+    _server: FastMCP, *, config: Config | None = None
+) -> AsyncIterator[dict[str, Runtime]]:
+    runtime = Runtime(config or _get_config())
+    try:
+        await check_permissions(runtime)
+        yield {"clover": runtime}
+    finally:
+        await runtime.close()
+
+
+def _runtime() -> Runtime:
+    runtime = get_context().lifespan_context.get("clover")
+    if not isinstance(runtime, Runtime):
+        raise RuntimeError("Clover server has not started.")
+    return runtime
+
+
+def _get_client() -> CloverClient:
+    return _runtime().client()
 
 
 _INSTRUCTIONS = (
     "Tools for querying and managing a Clover POS merchant: "
-    "sales reporting, inventory, orders, and customers. "
+    "sales reporting, inventory, orders, and customers. Use whoami to check write permissions. "
+    "Writes require MCP elicitation by default. Never supply confirm=True without user approval. "
     "IMPORTANT: This server does NOT support payment capture, refunds, "
     "voids, or charge creation — those actions must be performed in the "
     "Clover dashboard directly."
 )
 
-# Resolve the layer-1 OAuth provider once, at construction. FastMCP wires the
-# Protected Resource Metadata routes from this — it can't be attached later.
-_BOOT_CONFIG = _boot_config()
-_auth = build_auth_provider(_BOOT_CONFIG) if _BOOT_CONFIG is not None else None
 
-mcp: FastMCP = FastMCP(
-    "Clover POS",
-    instructions=_INSTRUCTIONS,
-    lifespan=_lifespan,
-    auth=_auth,
-)
+class _SelfHostedServer(FastMCP):
+    """Apply the same HTTP policy to the CLI, factory and ASGI entry points."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(
+            "Clover POS",
+            version=__version__,
+            instructions=_INSTRUCTIONS,
+            strict_input_validation=True,
+            lifespan=partial(_lifespan, config=config),
+            auth=build_auth_provider(config),
+        )
+        self._endpoint_path = config.http_path
+        public = urlsplit(config.public_url)
+        self._public_host = public.netloc
+        self._public_origin = f"{public.scheme}://{public.netloc}"
+
+    def http_app(self, path: str | None = None, *args: Any, **kwargs: Any) -> StarletteWithLifespan:
+        # FastMCP's automatic protection depends on the bind address. Keep it
+        # enabled behind a TLS proxy and on non-loopback interfaces as well.
+        if path is not None and path != self._endpoint_path:
+            raise RuntimeError("HTTP endpoint path must match CLOVER_HTTP_PATH.")
+        kwargs.update(
+            host_origin_protection=True,
+            allowed_hosts=[self._public_host],
+            allowed_origins=[self._public_origin],
+        )
+        return super().http_app(self._endpoint_path, *args, **kwargs)
+
+
+_BOOT_CONFIG = _boot_config()
+mcp: FastMCP
+if _BOOT_CONFIG and _BOOT_CONFIG.transport == "http":
+    mcp = _SelfHostedServer(_BOOT_CONFIG)
+else:
+    mcp = FastMCP(
+        "Clover POS",
+        version=__version__,
+        strict_input_validation=True,
+        instructions=_INSTRUCTIONS,
+        lifespan=_lifespan,
+        auth=None if _BOOT_CONFIG and _BOOT_CONFIG.managed_auth else _StdioOnly(),
+    )
 
 # Layer 3 — predefined prompt workflows (no LLM call; they drive the read tools).
 register_prompts(mcp)
@@ -136,174 +199,17 @@ async def _healthz(_request: Any) -> Any:
 
 
 async def create_server() -> FastMCP:
-    """Hosted/remote entrypoint (e.g. FastMCP Cloud `fastmcp run server.py:create_server`).
-
-    Fail-closed: always builds the layer-1 OAuth resource server and refuses to
-    construct without an IdP — so a managed HTTP deploy can never accidentally
-    serve unauthenticated, regardless of the CLOVER_TRANSPORT value. Tool
-    definitions are copied from the module-level server so there's one source.
-    """
-    config = replace(load_config(), transport="http")  # force http → auth mandatory
-    auth = build_auth_provider(config)  # raises without jwks_uri + issuer + public_url
-    server: FastMCP = FastMCP(
-        "Clover POS", instructions=_INSTRUCTIONS, lifespan=_lifespan, auth=auth
-    )
-    server.mount(mcp)  # expose all tools (no prefix)
+    """Self-hosted HTTP factory. Bind authorization and merchant data to one config."""
+    config = replace(load_config(), transport="http")
+    server = _SelfHostedServer(config)
+    # Reuse the definitions without mounting a second server (which would run
+    # another lifespan and could route requests through a different tenant map).
+    for tool in await mcp.list_tools():
+        server.add_tool(tool)
+    register_prompts(server)
+    register_resources(server)
+    server.custom_route("/healthz", methods=["GET"])(_healthz)
     return server
-
-
-# Cached config + clients. In single-merchant mode one client is reused; in
-# multi-merchant mode one client is cached per resolved tenant identity.
-_config: Config | None = None
-_client: CloverClient | None = None
-_clients: dict[str, CloverClient] = {}
-_tenants_cache: dict[str, Any] | None = None
-
-
-def _get_config() -> Config:
-    global _config
-    if _config is None:
-        _config = _BOOT_CONFIG or load_config()
-    return _config
-
-
-def _get_tenants() -> dict[str, Any]:
-    """Parse the tenant map once per process (env blob + file store)."""
-    global _tenants_cache
-    if _tenants_cache is None:
-        _tenants_cache = load_tenants(_get_config())
-    return _tenants_cache
-
-
-def _get_client() -> CloverClient:
-    """Return the Clover client for the current call.
-
-    Single-merchant (stdio or single http): a reused module-level client.
-    Multi-tenant (http): resolve the tenant from the request's validated token
-    identity and return a per-tenant client (built once, then cached).
-    """
-    config = _get_config()
-    if config.multi_merchant:
-        key = request_tenant_key(config)
-        client = _clients.get(key)
-        if client is None:
-            client = CloverClient(tenant_config(config, _get_tenants(), key), tenant=key)
-            _clients[key] = client
-        return client
-
-    global _client
-    if _client is None:
-        _client = CloverClient(config)
-    return _client
-
-
-# ── Startup permission self-check ─────────────────────────────────────────────
-
-
-async def _check_permissions() -> None:
-    """Best-effort startup self-check: probe one read per required permission and
-    log problems. It NEVER crashes the process — a hosted platform's pre-flight
-    must be able to start the server, and upstream credential/scope/network issues
-    surface as 401/403 on the first tool call instead of killing startup.
-    """
-    try:
-        config = _get_config()
-    except Exception as exc:  # noqa: BLE001 — bad/absent env: warn, still start
-        print(f"WARNING: could not load configuration at startup: {exc}", file=sys.stderr)
-        return
-
-    if config.read_only:
-        print(
-            "clover-mcp is in READ-ONLY mode (CLOVER_READ_ONLY=true) — all write "
-            "tools will refuse before any Clover API call.",
-            file=sys.stderr,
-        )
-
-    if config.write_limit_count > 0:
-        print(
-            f"Write-velocity guard active: max {config.write_limit_count} writes per "
-            f"{config.write_limit_window_s}s per tenant (CLOVER_WRITE_LIMIT_COUNT).",
-            file=sys.stderr,
-        )
-
-    # Multi-merchant has no single startup merchant — credentials and scopes are
-    # resolved (and surfaced as 403s) per request instead.
-    if config.multi_merchant:
-        print(
-            "Starting in multi-merchant http mode; per-merchant permission checks "
-            "happen on first use.",
-            file=sys.stderr,
-        )
-        # SECURITY warning (non-fatal): forwarded-header routing without the trust
-        # opt-in. The server still boots so `whoami` can run the header-spoofing
-        # test, but every DATA call fails closed in request_tenant_key until the
-        # gateway is verified and CLOVER_TRUST_IDENTITY_HEADER=true is set.
-        if config.tenant_header and not config.trust_identity_header:
-            print(
-                f"WARNING: CLOVER_TENANT_HEADER={config.tenant_header!r} routes tenants by a "
-                "forwarded header, but CLOVER_TRUST_IDENTITY_HEADER is not set. All data tools "
-                "will FAIL CLOSED until you run the header-spoofing test (docs/SECURITY.md) and "
-                "opt in. `whoami` still works so you can run that test.",
-                file=sys.stderr,
-            )
-        return
-
-    try:
-        client = _get_client()
-    except Exception as exc:  # noqa: BLE001 — surface at call time, don't crash startup
-        print(f"WARNING: could not build Clover client at startup: {exc}", file=sys.stderr)
-        return
-
-    missing: list[str] = []
-
-    # Required scopes gate startup. EMPLOYEES_R is optional (v1.1 employee/shift
-    # tools are opt-in): a 403 only warns so merchants without it keep working.
-    probes: list[tuple[str, str, bool]] = [
-        ("MERCHANT_R", f"/v3/merchants/{client._config.merchant_id}", True),
-        ("PAYMENTS_R", "/payments", True),
-        ("ORDERS_R", "/orders", True),
-        ("INVENTORY_R", "/items", True),
-        ("CUSTOMERS_R", "/customers", True),
-        ("EMPLOYEES_R", "/employees", False),
-    ]
-
-    for perm, path, required in probes:
-        try:
-            await client.get(path, limit=1)
-        except CloverAPIError as exc:
-            if exc.status_code == 403:
-                if required:
-                    missing.append(f"  • {perm}: {exc.message}")
-                else:
-                    print(
-                        f"WARNING: {perm} not granted — its tools will return 403 "
-                        "(employee/shift tools are optional).",
-                        file=sys.stderr,
-                    )
-            elif exc.status_code == 401:
-                print(
-                    "WARNING: Invalid or expired Clover access token — tool calls will "
-                    "fail until CLOVER_ACCESS_TOKEN is fixed.",
-                    file=sys.stderr,
-                )
-                return
-            else:
-                # Transient (5xx / rate limit): don't block startup — tools surface it later.
-                print(
-                    f"WARNING: permission probe for {perm} failed: {exc.message}", file=sys.stderr
-                )
-        except Exception as exc:  # noqa: BLE001 — network error etc.; warn, don't crash startup
-            print(f"WARNING: permission probe for {perm} skipped: {exc}", file=sys.stderr)
-
-    if missing:
-        print("WARNING: Missing required Clover permissions:", file=sys.stderr)
-        for m in missing:
-            print(m, file=sys.stderr)
-        print(
-            "Grant these permissions via the Clover Developer Dashboard and reinstall "
-            "the app on the merchant account; affected tools will return 403 until then.",
-            file=sys.stderr,
-        )
 
 
 # ── Tool behaviour annotations ────────────────────────────────────────────────
@@ -331,7 +237,8 @@ async def whoami() -> dict[str, Any]:
     identity claim your platform (e.g. FastMCP Cloud / Horizon) actually provides,
     so you can key CLOVER_TENANTS_JSON correctly.
     """
-    return auth_context(_get_config(), _get_tenants())
+    runtime = _runtime()
+    return auth_context(runtime.config, runtime.tenants)
 
 
 @mcp.tool(annotations=_READ)
@@ -436,7 +343,7 @@ async def get_tips_by_employee(
 async def get_sales_by_hour(date: str | None = None) -> dict[str, Any]:
     """Return gross sales bucketed by local hour-of-day for a single day (default: today).
 
-    Buckets use the merchant's local timezone, falling back to UTC with a note
+    Defaults to today at the merchant. Uses the local timezone, falling back to UTC with a note
     if unavailable. Requires PAYMENTS_R.
     """
     return await _get_sales_by_hour(_get_client(), date=date)
@@ -786,6 +693,7 @@ async def draft_customer_message(ctx: Context, customer_id: str, intent: str) ->
 
 @mcp.tool(annotations=_WRITE_ADD)
 async def create_customer(
+    ctx: Context,
     first_name: str,
     last_name: str,
     email: str | None = None,
@@ -793,6 +701,7 @@ async def create_customer(
     marketing_allowed: bool | None = None,
     confirm_duplicate: bool = False,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> dict[str, Any]:
     """Modifies merchant data. Create a new customer record in Clover.
 
@@ -801,6 +710,7 @@ async def create_customer(
     the call is refused and the existing match is returned.
 
     dry_run=True returns the would-be POST payload without sending it.
+    Requires approval via MCP elicitation by default.
     Requires CUSTOMERS_R (duplicate check) and CUSTOMERS_W (write).
     """
     return await _create_customer(
@@ -812,15 +722,19 @@ async def create_customer(
         marketing_allowed=marketing_allowed,
         confirm_duplicate=confirm_duplicate,
         dry_run=dry_run,
+        ctx=ctx,
+        confirm=confirm,
     )
 
 
 @mcp.tool(annotations=_WRITE_SET)
 async def set_item_price_cents(
+    ctx: Context,
     item_id: str,
     new_price_cents: int,
     expected_current_price_cents: int,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> dict[str, Any]:
     """Modifies merchant data. Set an item's price (in cents, absolute value).
 
@@ -828,29 +742,45 @@ async def set_item_price_cents(
     expected_current_price_cents (prevents stale-context overwrites). Bounds:
     0 <= new_price_cents <= 100_000_000. dry_run=True previews the PUT body
     (still performs one read to fetch current price/name) and never writes.
+    Requires approval via MCP elicitation by default.
     Requires INVENTORY_R and INVENTORY_W.
     """
     return await _set_item_price_cents(
-        _get_client(), item_id, new_price_cents, expected_current_price_cents, dry_run
+        _get_client(),
+        item_id,
+        new_price_cents,
+        expected_current_price_cents,
+        dry_run,
+        ctx=ctx,
+        confirm=confirm,
     )
 
 
 @mcp.tool(annotations=_WRITE_SET)
 async def set_item_stock_quantity(
+    ctx: Context,
     item_id: str,
     new_quantity: int,
     expected_current_quantity: int,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> dict[str, Any]:
     """Modifies merchant data. Set an item's stock to an ABSOLUTE quantity (not a delta).
 
     Optimistic lock: refuses unless current stock equals expected_current_quantity.
     Bounds: 0 <= new_quantity <= 1_000_000. dry_run=True previews the PUT body
     (still performs one read to fetch current stock) and never writes.
+    Requires approval via MCP elicitation by default.
     Requires INVENTORY_R and INVENTORY_W.
     """
     return await _set_item_stock_quantity(
-        _get_client(), item_id, new_quantity, expected_current_quantity, dry_run
+        _get_client(),
+        item_id,
+        new_quantity,
+        expected_current_quantity,
+        dry_run,
+        ctx=ctx,
+        confirm=confirm,
     )
 
 
@@ -866,8 +796,7 @@ async def create_category(
 ) -> dict[str, Any]:
     """Modifies merchant data. Create a new inventory category.
 
-    Previews on dry_run; confirms via your client's prompt (MCP elicitation) or
-    confirm=True before writing. Requires INVENTORY_W.
+    Previews on dry_run. Confirms via MCP elicitation by default. Requires INVENTORY_W.
     """
     return await _create_category(_get_client(), ctx, name, dry_run=dry_run, confirm=confirm)
 
@@ -878,8 +807,7 @@ async def create_item(
 ) -> dict[str, Any]:
     """Modifies merchant data. Create a new inventory item (name + price in cents).
 
-    Bounds 0–100_000_000 cents. Previews on dry_run; confirms via MCP elicitation
-    or confirm=True before writing. Requires INVENTORY_W.
+    Bounds 0–100_000_000 cents. Previews on dry_run; confirms via MCP elicitation before writing. Requires INVENTORY_W.
     """
     return await _create_item(
         _get_client(), ctx, name, price_cents, dry_run=dry_run, confirm=confirm
@@ -892,7 +820,7 @@ async def create_order(
 ) -> dict[str, Any]:
     """Modifies merchant data. Create a new open order (no line items, no payment).
 
-    Previews on dry_run; confirms via MCP elicitation or confirm=True before
+    Previews on dry_run; confirms via MCP elicitation by default before
     writing. Add items with add_line_item. Requires ORDERS_W.
     """
     return await _create_order(_get_client(), ctx, note=note, dry_run=dry_run, confirm=confirm)
@@ -905,7 +833,7 @@ async def add_line_item(
     """Modifies merchant data. Add a catalog item as a line item to an order.
 
     Name/price are copied from the catalog item. Previews on dry_run; confirms via
-    MCP elicitation or confirm=True before writing. Requires ORDERS_W. No payment.
+    MCP elicitation by default before writing. Requires ORDERS_W. No payment.
     """
     return await _add_line_item(
         _get_client(), ctx, order_id, item_id, dry_run=dry_run, confirm=confirm
@@ -925,7 +853,7 @@ async def update_customer(
     """Modifies merchant data. Update a customer's name and/or marketing opt-in.
 
     Only the fields you pass change. Previews on dry_run; confirms via MCP
-    elicitation or confirm=True before writing. Requires CUSTOMERS_W.
+    elicitation by default before writing. Requires CUSTOMERS_W.
     """
     return await _update_customer(
         _get_client(),
@@ -939,7 +867,11 @@ async def update_customer(
     )
 
 
-@mcp.tool(annotations=_WRITE_SET)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
+    )
+)
 async def apply_order_discount(
     ctx: Context,
     order_id: str,
@@ -957,8 +889,8 @@ async def apply_order_discount(
     or catalogue_discount_id must be given. Catalogue discounts are resolved
     client-side (name + percentage/amount fetched from list_discounts and sent
     inline). Previews on dry_run (includes current discounts + a client-computed
-    line-item subtotal — Clover has no computed order total); confirms via MCP
-    elicitation or confirm=True before writing. Requires ORDERS_W.
+    line-item subtotal). Requires an open order. Rechecks the order after
+    approval and refuses if it changed. Requires ORDERS_R and ORDERS_W.
     """
     return await _apply_order_discount(
         _get_client(),
@@ -1007,8 +939,7 @@ async def create_modifier_group(
     """Modifies merchant data. Create a new modifier group (e.g. "Milk options").
 
     Duplicate guard: refuses if a group with the same name (case-insensitive)
-    already exists. Previews on dry_run; confirms via MCP elicitation or
-    confirm=True before writing. Requires INVENTORY_W.
+    already exists. Previews on dry_run; confirms via MCP elicitation before writing. Requires INVENTORY_W.
     """
     return await _create_modifier_group(_get_client(), ctx, name, dry_run=dry_run, confirm=confirm)
 
@@ -1026,7 +957,7 @@ async def create_modifier(
 
     Pre-check: verifies the modifier group exists (404 -> clear error). Bounds:
     0 <= price_cents <= 100_000_000. Previews on dry_run; confirms via MCP
-    elicitation or confirm=True before writing. Requires INVENTORY_W.
+    elicitation by default before writing. Requires INVENTORY_W.
     """
     return await _create_modifier(
         _get_client(),
@@ -1046,7 +977,6 @@ async def create_tag(
     """Modifies merchant data. Create a new tag/label used to group items.
 
     Duplicate guard: refuses if a tag with the same name (case-insensitive)
-    already exists. Previews on dry_run; confirms via MCP elicitation or
-    confirm=True before writing. Requires INVENTORY_W.
+    already exists. Previews on dry_run; confirms via MCP elicitation before writing. Requires INVENTORY_W.
     """
     return await _create_tag(_get_client(), ctx, name, dry_run=dry_run, confirm=confirm)

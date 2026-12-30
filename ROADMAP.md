@@ -148,9 +148,8 @@ confirmation, see Layer 4 elicitation) / **excluded** (safety).
       (`GET /employees/{id}/shifts`) are the only time-detail Clover has, and
       `list_shifts`/`list_active_shifts` already cover them. Bonus correction
       recorded in `docs/endpoints.md`: the earlier note claiming no
-      merchant-level `GET /shifts` exists was wrong — it works (200), but the
-      existing per-employee-iteration implementation is kept because it already
-      enriches employee names, which the merchant-level shape doesn't carry.
+      merchant-level `GET /shifts` exists was wrong. It returned 200. Merchant-wide
+      tools now join the paginated shifts and employee directory by ID.
 - [x] **Credits / authorizations** — _resolved-shipped, 2026-07-05._ `list_credits`
       (`PAYMENTS_R`). Payment authorizations remain excluded with the rest of the
       payments surface (see "Stays excluded" below).

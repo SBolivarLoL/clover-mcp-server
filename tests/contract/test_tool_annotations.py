@@ -92,7 +92,6 @@ ADDITIVE_WRITES = [
 # Set-style writes: destructiveHint=True, idempotentHint=True (overwrite an
 # existing value — repeat calls with the same args are no-ops)
 SET_WRITES = [
-    "apply_order_discount",
     "update_item_name",
 ]
 
@@ -160,3 +159,18 @@ async def test_set_writes_are_destructive_and_idempotent(name: str) -> None:
     assert ann.destructiveHint is True  # overwrites existing value
     assert ann.idempotentHint is True
     assert ann.openWorldHint is True
+
+
+async def test_discount_can_stack_and_must_not_be_replayed() -> None:
+    ann = (await server.mcp.get_tool("apply_order_discount")).annotations
+    assert ann.readOnlyHint is False
+    assert ann.destructiveHint is True
+    assert ann.idempotentHint is False
+
+
+@pytest.mark.parametrize("name", WRITE_TOOLS)
+async def test_all_write_schemas_require_deliberate_confirmation(name: str) -> None:
+    schema = (await server.mcp.get_tool(name)).to_mcp_tool().inputSchema["properties"]
+    assert schema["confirm"]["default"] is False
+    assert schema["confirm"]["type"] == "boolean"
+    assert schema["dry_run"]["type"] == "boolean"

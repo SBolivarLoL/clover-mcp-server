@@ -146,9 +146,7 @@ def test_http_with_full_idp_builds_provider() -> None:
     assert provider is not None
 
 
-def test_http_without_audience_warns(capsys: pytest.CaptureFixture[str]) -> None:
-    """RFC 8707 defense in depth: building http auth without an audience must warn
-    (but still build — some single-app IdPs don't set aud)."""
+def test_http_without_audience_uses_endpoint(capsys: pytest.CaptureFixture[str]) -> None:
     provider = build_auth_provider(
         _base_config(
             transport="http",
@@ -158,6 +156,7 @@ def test_http_without_audience_warns(capsys: pytest.CaptureFixture[str]) -> None
         )
     )
     assert provider is not None
+    assert provider.token_verifier.audience == "https://mcp.example.com/mcp"
     assert "CLOVER_AUTH_AUDIENCE" in capsys.readouterr().err
 
 
@@ -228,9 +227,91 @@ def test_tenant_key_uses_configured_claim() -> None:
     )
 
 
-def test_tenant_key_defaults_to_email_then_subject() -> None:
-    assert tenant_key({"email": "a@b.c"}, "sub1", "") == "a@b.c"
+def test_tenant_key_defaults_to_subject_even_when_email_is_present() -> None:
+    assert tenant_key({"email": "a@b.c"}, "sub1", "") == "sub1"
     assert tenant_key({}, "SUBONLY", "") == "SUBONLY"
+    assert tenant_key({"sub": "token-sub"}, None, "") == "token-sub"
+    assert tenant_key({"email": "a@b.c", "email_verified": True}, "sub1", "email") == "a@b.c"
+
+
+@pytest.mark.parametrize("verified", [False, "true", 1, None])
+def test_email_routing_requires_verification(verified) -> None:
+    with pytest.raises(PermissionError, match="email_verified"):
+        tenant_key({"email": "a@b.c", "email_verified": verified}, "safe-sub", "email")
+
+
+@pytest.mark.parametrize("value", [None, 123, True, {"id": "M1"}, ["M1"], " ", " M1"])
+def test_tenant_key_requires_a_nonempty_string(value) -> None:
+    with pytest.raises(PermissionError):
+        tenant_key({"store": value}, "other", "store")
+
+
+@pytest.mark.parametrize("invalid", ["[]", "null", '{"x": {}, "x": {}}', '{"x": {"secret":'])
+def test_invalid_provisioning_never_falls_back_to_file(tmp_path, monkeypatch, invalid):
+    store = tmp_path / "tenants.json"
+    store.write_text('{"legacy": {"merchant_id":"M1"}}')
+    monkeypatch.setenv("CLOVER_TENANTS_JSON", invalid)
+    with pytest.raises(RuntimeError, match="CLOVER_TENANTS_JSON"):
+        load_tenants(_base_config(merchant_store=store))
+    monkeypatch.delenv("CLOVER_TENANTS_JSON")
+    store.write_text(invalid)
+    with pytest.raises(RuntimeError, match="CLOVER_MERCHANT_STORE"):
+        load_tenants(_base_config(merchant_store=store))
+
+
+@pytest.mark.parametrize("name", ["auth_issuer", "auth_jwks_uri", "public_url"])
+def test_http_requires_https(name):
+    urls = dict(
+        auth_issuer="https://idp.example",
+        auth_jwks_uri="https://idp.example/jwks",
+        public_url="https://mcp.example",
+    )
+    urls[name] = "http://example.invalid"
+    with pytest.raises(RuntimeError, match="HTTPS"):
+        build_auth_provider(_base_config(transport="http", **urls))
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_signed_token_must_be_for_this_resource(monkeypatch, explicit):
+    from fastmcp.server.auth.providers.jwt import RSAKeyPair
+
+    key = RSAKeyPair.generate()
+    issuer = "https://idp.example/"
+    audience = "clover-api" if explicit else "https://mcp.example/pos"
+    config = _base_config(
+        transport="http",
+        auth_jwks_uri=issuer + "jwks",
+        auth_issuer=issuer,
+        public_url="https://mcp.example/",
+        http_path="/pos",
+        auth_audience=audience if explicit else "",
+        auth_scopes=("read",),
+    )
+    provider = build_auth_provider(config)
+
+    async def public_key(_token):
+        return key.public_key
+
+    # Replace only the key fetch. Use the actual verifier and freshly signed fixtures.
+    monkeypatch.setattr(provider.token_verifier, "_get_verification_key", public_key)
+
+    def token(**overrides):
+        args = dict(subject="user1", issuer=issuer, scopes=["read"], audience=audience)
+        return key.create_token(**{**args, **overrides})
+
+    accepted = await provider.verify_token(token())
+    assert accepted and tenant_key(accepted.claims, None, "") == "user1"
+    for invalid in (
+        token(audience=None),
+        token(audience="other"),
+        token(scopes=["other"]),
+        token(issuer="https://other.example/"),
+        token(expires_in_seconds=-60),
+        token(additional_claims={"exp": None}),
+        token(additional_claims={"nbf": 4_000_000_000}),
+        token(additional_claims={"nbf": True}),
+    ):
+        assert await provider.verify_token(invalid) is None
 
 
 def test_tenant_key_raises_when_absent() -> None:
@@ -369,3 +450,34 @@ def test_tenant_config_missing_env_reference_fails_closed(
     tenants = {"a@b.c": {"merchant_id": "M1", "access_token_env": "CLOVER_TOKEN_MISSING"}}
     with pytest.raises(PermissionError, match="unset/empty"):
         tenant_config(_base_config(), tenants, "a@b.c")
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("CLOVER_TENANT_HEADER", "x-user"),
+        ("CLOVER_TENANT_CLAIM", "sub"),
+        ("CLOVER_TRUST_IDENTITY_HEADER", "true"),
+    ],
+)
+def test_single_merchant_cannot_silently_ignore_tenant_routing(clean_env, name, value):
+    clean_env.setenv("CLOVER_MERCHANT_ID", "M1")
+    clean_env.setenv("CLOVER_ACCESS_TOKEN", "synthetic")
+    clean_env.setenv(name, value)
+    with pytest.raises(RuntimeError, match="CLOVER_MULTI_MERCHANT=true"):
+        load_config()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("region", False),
+        ("oauth_client_id", ["app"]),
+        ("oauth_client_secret", {"secret": "private"}),
+    ],
+)
+def test_invalid_tenant_credentials_are_not_coerced_to_strings(name, value):
+    data = {"merchant_id": "M1", "access_token": "test", name: value}
+    with pytest.raises(PermissionError, match="Invalid tenant") as exc:
+        tenant_config(_base_config(), {"alice": data}, "alice")
+    assert "private" not in str(exc.value)

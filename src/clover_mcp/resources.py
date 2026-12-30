@@ -41,8 +41,8 @@ def register_resources(mcp: FastMCP) -> None:
         return {
             "summary": (
                 "Run a Clover POS merchant by conversation: reporting, inventory, "
-                "orders, and customers. Reads are allowlist-shaped (no card/PII leakage); "
-                "writes require confirmation (MCP elicitation or confirm=True)."
+                "orders, and customers. Reads use field allowlists. "
+                "Writes require approval. Use whoami to check write policy."
             ),
             "read_tools": reads,
             "write_tools": writes,

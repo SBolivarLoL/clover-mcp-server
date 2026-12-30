@@ -37,13 +37,15 @@ the JWT signature and claims. Two deployment shapes:
   CLOVER_AUTH_ISSUER=https://idp.example.com/
   CLOVER_AUTH_JWKS_URI=https://idp.example.com/.well-known/jwks.json
   CLOVER_AUTH_AUDIENCE=clover-mcp            # RFC 8707 — bind tokens to this resource
-  CLOVER_AUTH_SCOPES="clover.read clover.write"   # optional required scopes
+  CLOVER_AUTH_SCOPES=clover.read          # required on every request
+  CLOVER_AUTH_WRITE_SCOPE=clover.write    # additionally required for changes
   ```
-  (Missing issuer/JWKS/public-URL → the server refuses to start. Missing audience
-  → a startup warning; set it.)
+  The issuer, JWKS endpoint and public URL are required. The audience defaults
+  to the public MCP endpoint, including its path. Tokens must expire.
 
 - **Managed gateway (Horizon does SSO).** The gateway authenticates the user
-  (its own SSO/SAML) and forwards identity as a header. clover-mcp then routes by
+  (its own SSO/SAML) and forwards identity as a header. After isolating the backend,
+  set `CLOVER_MANAGED_AUTH=true`. The server routes by
   that header — **fail-closed** until you verify the gateway strips client-supplied
   copies. See the header-spoofing test in [SECURITY.md](SECURITY.md).
 
@@ -63,14 +65,15 @@ Map SCIM events onto tenant lifecycle:
 |---|---|
 | User created / assigned the app | Add `{identity: {merchant_id, access_token_env}}` to the tenant map |
 | User updated | Update the tenant entry (e.g. rotate the token reference) |
-| **User deprovisioned** | **Remove the tenant entry** → the next request fails closed (no tenant → no data). This is the critical security action. |
+| **User deprovisioned** | Revoke access in the IdP and remove the identity from both the file and any environment overlay. |
 
-Because unmapped identities already **fail closed**, an out-of-band deprovision
-(remove the mapping) is safe by default. For automation, drive the map from a
-secret manager or DB and update it from your SCIM webhook — swap `load_tenants`
-in `remote.py` for that lookup (same `{key: entry}` shape). Reference tokens by
-env-var name (`access_token_env`) so each merchant's secret is injected and rotated
-independently — never inline every token in one blob.
+Replace the file atomically. The server rechecks the file revision at tool entry
+and before dispatch, so a removed identity cannot keep using a cached client.
+An in-flight operation that has already reached Clover can still complete.
+Environment entries override the file and require a worker restart when changed.
+Restart to dispose of cached credentials. Keep the directory private, reference
+secrets via `access_token_env` and `refresh_token_env`, and verify the refusal
+from a new request before declaring a deprovision complete.
 
 ## Multi-tenant authorization (implemented)
 
@@ -78,7 +81,8 @@ This is enforced in code, not aspirational:
 
 - **Tenant derived from the validated identity**, never a client-supplied value.
   `request_tenant_key()` uses the configured claim (`CLOVER_TENANT_CLAIM`), else
-  `email`/subject; header routing requires `CLOVER_TRUST_IDENTITY_HEADER=true`.
+  `sub`. The `email` claim requires `email_verified=true`. Managed header routing
+  requires `CLOVER_TRUST_IDENTITY_HEADER=true`.
 - **Per-tenant isolation** — a client and token store are built per resolved
   tenant; merchant A's token can never serve merchant B.
 - **Fail-closed everywhere** — no identity, no mapping, or an untrusted header →
@@ -93,11 +97,12 @@ duties).
 
 ## Audit logging
 
-Every write emits a structured audit record to stderr (`method`, `path`, `status`,
-`merchant`) — see [README → Observability](../README.md#observability). Ship stderr
-to your log pipeline (CloudWatch, Loki, Datadog) and you have a per-merchant,
-per-mutation audit trail. Combine with the IdP's login/audit logs for the full
-"who logged in → what they changed" story. Optional OpenTelemetry spans
+By default the server logs write outcomes to stderr (`method`, `path`, `status`,
+`merchant` and, in multi-merchant mode, `tenant_hash`). See [README → Observability](../README.md#observability). Ship stderr
+only to an approved collector. The pseudonym is the first 24 hexadecimal digits
+of the SHA-256 digest of the UTF-8 tenant key. It can be correlated with a known
+identity. Treat it as sensitive and use IdP logs for individual attribution,
+particularly when multiple users share one merchant identity. Optional OpenTelemetry spans
 (`clover.http`) add distributed tracing across the same calls.
 
 ## What we deliberately do NOT build

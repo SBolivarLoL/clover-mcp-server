@@ -87,7 +87,7 @@ async def test_fractional_stock_blocks_real_write(test_config):
         return httpx.Response(200, json={"id": "I", "name": "Sample"})
 
     async with await mock_client(test_config, handler) as client:
-        result = await set_item_stock_quantity(client, "I", 20, 10)
+        result = await set_item_stock_quantity(client, "I", 20, 10, confirm=True)
     assert "PUT" not in methods, (methods, result)
     assert result["reason"] == "optimistic_lock_mismatch"
 
@@ -115,7 +115,8 @@ async def test_parallel_401_refreshes_only_failed_credential(test_config, monkey
     stored_token = "old"
     rotations = 0
 
-    async def refresh(config, failed_token):
+    async def refresh(config, failed_token, *, check_grant):
+        check_grant()
         nonlocal stored_token, rotations
         failed_tokens.append(failed_token)
         # Model auth.refresh_access_token's stored-token deduplication contract.
@@ -165,7 +166,7 @@ async def test_empty_success_does_not_report_old_price(test_config):
         return httpx.Response(200, json={"id": "I", "name": "Sample", "price": 100})
 
     async with await mock_client(test_config, handler) as client:
-        result = await set_item_price_cents(client, "I", 200, 100)
+        result = await set_item_price_cents(client, "I", 200, 100, confirm=True)
     assert result["item"]["price"] == 200, result
 
 

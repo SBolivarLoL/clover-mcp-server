@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import httpx
 
 
@@ -50,8 +52,34 @@ def _not_found_remedy(context: str) -> str:
     return max(matches, key=lambda m: len(m[0]))[1]
 
 
+def _safe_detail(response: httpx.Response) -> str:
+    """Keep generic Clover diagnostics verbatim, never echo arbitrary upstream text."""
+    try:
+        body = response.json()
+    except (ValueError, UnicodeError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    message = body.get("message") or (error.get("message") if isinstance(error, dict) else None)
+    if isinstance(message, str) and re.fullmatch(
+        r"(?:(?:item|order|customer|category|employee|merchant|resource) )?not found"
+        r"|gone|forbidden|permission denied|invalid id"
+        r"|missing (?:merchant|payments|orders|inventory|customers|employees)_[rw]",
+        message,
+        re.IGNORECASE | re.ASCII,
+    ):
+        return f": {message}"
+    return ""
+
+
+def retry_after_seconds(response: httpx.Response) -> int | None:
+    raw = response.headers.get("Retry-After", "").strip()
+    return int(raw) if len(raw) <= 10 and raw.isascii() and raw.isdigit() else None
+
+
 def raise_for_status(
-    response: httpx.Response, *, context: str = "", auth_mode: str = "token"
+    response: httpx.Response, *, context: str = "", auth_mode: str = "token", write: bool = False
 ) -> None:
     """Parse a Clover error response and raise CloverAPIError with a clear message.
 
@@ -64,19 +92,8 @@ def raise_for_status(
     ctx = f" (while {context})" if context else ""
     retry_after: int | None = None
 
-    try:
-        body = response.json()
-        # Clover wraps errors as {"message": "..."} or {"error": {"message": "..."}}
-        if isinstance(body, dict):
-            clover_msg = (
-                body.get("message") or (body.get("error") or {}).get("message") or response.text
-            )
-        else:
-            clover_msg = response.text
-    except Exception:
-        clover_msg = response.text or f"HTTP {response.status_code}"
-
     code = response.status_code
+    detail = _safe_detail(response) if code in (403, 404) else ""
 
     if code == 401:
         if auth_mode == "oauth_refresh":
@@ -91,20 +108,21 @@ def raise_for_status(
                 "Regenerate your token or check CLOVER_ACCESS_TOKEN."
             )
     elif code == 403:
-        msg = f"Permission denied{ctx}: {clover_msg}. Check that your token has the required Clover permission scope."
+        msg = f"Permission denied{ctx}{detail}. Check that your token has the required Clover permission scope."
     elif code == 404:
-        msg = f"Resource not found{ctx}: {clover_msg}"
+        msg = f"Resource not found{ctx}{detail}"
         remedy = _not_found_remedy(context)
         if remedy:
             msg += f" — {remedy}"
     elif code == 429:
-        raw = response.headers.get("Retry-After", "")
-        retry_after = int(raw) if raw.isdigit() else None
-        wait = f" Retry after {retry_after}s." if retry_after else ""
+        retry_after = retry_after_seconds(response)
+        wait = f" Retry after {retry_after}s." if retry_after and not write else ""
         msg = f"Rate limited by Clover{ctx}.{wait}"
     elif 400 <= code < 500:
-        msg = f"Bad request (HTTP {code}){ctx}: {clover_msg}"
+        msg = f"Bad request (HTTP {code}){ctx}{detail}"
     else:
-        msg = f"Clover service error (HTTP {code}){ctx}: {clover_msg}"
+        msg = f"Clover service error (HTTP {code}){ctx}{detail}"
 
+    if write and (code == 429 or code >= 500):
+        msg += " The write was not replayed. Check the record before requesting fresh approval."
     raise CloverAPIError(code, msg, retry_after=retry_after)

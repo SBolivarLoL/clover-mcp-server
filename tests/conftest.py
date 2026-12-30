@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 import respx
@@ -10,28 +11,26 @@ import respx
 from clover_mcp.client import CloverClient
 from clover_mcp.config import Config
 
+
+# Collection imports the FastMCP entry point before function-scoped fixtures run.
+# Keep developer credentials out of boot configuration as well as test bodies.
+def pytest_configure(config: pytest.Config) -> None:
+    guard = pytest.MonkeyPatch()
+    config.add_cleanup(guard.undo)
+    guard.setenv("PYTHON_DOTENV_DISABLED", "1")
+    guard.setattr("clover_mcp.config.load_dotenv", lambda *a, **k: False)
+    for name in list(os.environ):
+        if name.startswith("CLOVER_"):
+            guard.delenv(name)
+
+
 TEST_MERCHANT_ID = "TESTMERCHANT1"
 TEST_TOKEN = "test_access_token"
 TEST_BASE = "https://apisandbox.dev.clover.com"
 
 
-@pytest.fixture(autouse=True)
-def _scrub_clover_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No test may see real CLOVER_* credentials from the developer's shell or
-    .env — scrub them before every test. Tests that need config set their own.
-
-    load_config() calls load_dotenv() at call time, so we also neutralize it here;
-    otherwise the developer's real .env would repopulate the vars mid-test."""
-    monkeypatch.setattr("clover_mcp.config.load_dotenv", lambda *a, **k: False)
-    for key in list(os.environ):
-        if key.startswith("CLOVER_"):
-            monkeypatch.delenv(key, raising=False)
-
-
 @pytest.fixture
-def test_config() -> Config:
-    from pathlib import Path
-
+def test_config(tmp_path: Path) -> Config:
     return Config(
         merchant_id=TEST_MERCHANT_ID,
         access_token=TEST_TOKEN,
@@ -41,7 +40,8 @@ def test_config() -> Config:
         refresh_token="",
         oauth_client_id="",
         oauth_client_secret="",
-        token_store=Path("/tmp/clover-mcp-test-tokens.json"),
+        token_store=tmp_path / "tokens.json",
+        require_elicitation=False,  # direct tool tests use trusted explicit confirmation
     )
 
 

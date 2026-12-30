@@ -8,7 +8,9 @@ MCP server for the Clover POS REST API — gives AI assistants (Claude, Cursor, 
 
 <!-- mcp-name: io.github.SBolivarLoL/clover-mcp -->
 
-> **Status:** v0.7.0 released; working tree (unreleased) — 56 tools, 6 prompts, both auth modes, 399 tests. Runs locally (stdio, single merchant) or remotely over HTTP with OAuth, single- or multi-tenant (see [docs/DEPLOY.md](docs/DEPLOY.md)). Endpoint contracts are sandbox-verified in [docs/endpoints.md](docs/endpoints.md).
+> **Source checkout** · 56 tools and 6 prompts. The changes below are unreleased.
+> The published 0.7.0 package has a different tool set and security defaults.
+> See the [upgrade checklist](docs/DEPLOY.md#upgrading-an-existing-deployment) before switching versions and the [endpoint audit](docs/endpoints.md) for sandbox evidence.
 
 > ⚠️ **Independent project — not affiliated with, endorsed by, or sponsored by Clover Network, LLC or Fiserv, Inc.** "Clover" is a trademark of its respective owner and is used here only nominatively to describe interoperability. Provided **as is**, without warranty — see [Legal & disclaimer](#legal--disclaimer).
 
@@ -44,17 +46,17 @@ MCP server for the Clover POS REST API — gives AI assistants (Claude, Cursor, 
 | `search_customers` / `get_customer` | read | cards never returned |
 | `whoami` | read | multi-tenant identity diagnostic (no secrets) |
 | `summarize_sales` / `inventory_reorder_suggestions` / `detect_sales_anomalies` / `suggest_item_categories` / `draft_customer_message` | AI | reason via your client's model; read-only suggestions |
-| `create_customer` / `update_customer` | write | dup-check + `dry_run`; update confirms via elicitation |
+| `create_customer` / `update_customer` | write | email and phone duplicate checks on create, preview and approval for both |
 | `create_item` / `create_category` / `create_order` / `add_line_item` | write | guarded: `dry_run` + confirm before writing |
-| `set_item_price_cents` / `set_item_stock_quantity` / `update_item_name` | write | optimistic-lock pre-check, bounds, `dry_run` |
-| `apply_order_discount` | write | exactly one of `percentage` / `amount_cents` / `catalogue_discount_id`; negates positive `amount_cents` to Clover's required negative wire value; catalogue path resolves name+value client-side; `dry_run` preview includes a client-computed line-item subtotal |
+| `set_item_price_cents` / `set_item_stock_quantity` / `update_item_name` | write | expected-value check, bounds, preview and approval |
+| `apply_order_discount` | write | exactly one of `percentage` / `amount_cents` / `catalogue_discount_id`; negates positive `amount_cents` to Clover's required negative wire value; requires an open order, previews the line-item subtotal and existing discounts, then rechecks the order after approval |
 | `create_modifier_group` / `create_modifier` / `create_tag` | write | dup-guard (group/tag) or parent pre-check (modifier); guarded: `dry_run` + confirm before writing |
 
 Every tool carries MCP behaviour annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint`) so clients can parallelize reads and prompt before writes.
 
 ## Install
 
-Published on [PyPI](https://pypi.org/project/clover-mcp/) — no clone needed:
+To run the [published release](https://pypi.org/project/clover-mcp/), use either command below.
 
 ```bash
 uvx clover-mcp          # run directly (recommended)
@@ -62,12 +64,14 @@ uvx clover-mcp          # run directly (recommended)
 pip install clover-mcp  # then launch with: clover-mcp
 ```
 
-From source (for development):
+For the version in this checkout, run the last three commands from the project root after configuring the environment below.
 
 ```bash
 git clone https://github.com/SBolivarLoL/clover-mcp-server
 cd clover-mcp-server
+uv venv --python 3.12
 uv pip install -e .
+uv run --no-sync clover-mcp
 ```
 
 ## Configuration
@@ -78,7 +82,7 @@ Copy `.env.example` to `.env` and fill in your values:
 cp .env.example .env
 ```
 
-Required:
+For one merchant using a static token, set both variables.
 
 | Variable | Description |
 |---|---|
@@ -92,14 +96,24 @@ Optional:
 | `CLOVER_REGION` | `na` | `na`, `eu`, or `la` |
 | `CLOVER_SANDBOX` | `false` | `true` to use the Clover sandbox |
 | `CLOVER_AUTH_MODE` | `token` | `token` or `oauth_refresh` |
-| `CLOVER_READ_ONLY` | `false` | Refuse every write before making a Clover request |
+| `CLOVER_READ_ONLY` | `false` | Block mutations before tool reads or prompts. Previews can still read Clover. |
+| `CLOVER_REQUIRE_ELICITATION` | `true` | Require the MCP client to accept each operation interactively. |
 | `CLOVER_WRITE_LIMIT_COUNT` | `10` | Maximum writes per safety window; `0` disables, negative values are rejected |
 | `CLOVER_WRITE_LIMIT_WINDOW_S` | `300` | Positive write-safety window in seconds |
+
+### Approving changes
+
+The example configuration starts with `CLOVER_READ_ONLY=true`. Use a Clover token with only the read permissions you need. Call `whoami` to see the active write policy. Every write supports `dry_run=true`. A preview can look up current prices, stock or discounts.
+
+With writes enabled, the client must accept an MCP elicitation for each mutation. A declined, unavailable or failed prompt stops the operation. Only set `CLOVER_REQUIRE_ELICITATION=false` for a trusted client that obtains approval separately. That setting permits a caller to supply `confirm=true`. A model can set this argument itself. Self-hosted HTTP writes also require a separate access-token scope.
+
+The server never automatically replays a mutation. If a connection drops, read the affected record before deciding whether a new attempt is needed. Price, stock and name checks serialize within one client. Separate processes and point-of-sale devices can still edit the same item concurrently.
 
 ### Auth modes
 
 - **`token`** — paste a static access token. Works for sandbox and single-merchant production use. If the token expires, regenerate it in the Clover Developer Dashboard.
-- **`oauth_refresh`** — the server auto-refreshes on expiry and persists the new token pair to `CLOVER_TOKEN_STORE` (default: `~/.config/clover-mcp/tokens.json`, mode 0600). Clover refresh tokens are single-use, so the rotated pair is written back after each refresh. Run `scripts/get_sandbox_token.py` to obtain tokens — it writes them straight to the store, so you only set `CLOVER_AUTH_MODE`, `CLOVER_OAUTH_CLIENT_ID`, `CLOVER_OAUTH_CLIENT_SECRET`, and `CLOVER_MERCHANT_ID` in `.env` (no token values needed). Pasting `CLOVER_ACCESS_TOKEN` / `CLOVER_REFRESH_TOKEN` into `.env` still works as an alternative.
+- **`oauth_refresh`** uses `CLOVER_OAUTH_CLIENT_ID` and a token pair. The server persists [Clover’s rotated tokens](https://docs.clover.com/dev/docs/refresh-access-tokens) in a private file. Production defaults to `~/.config/clover-mcp/tokens.json` and sandbox to `~/.config/clover-mcp/sandbox-tokens.json`. `CLOVER_TOKEN_STORE` overrides either path. Keep each merchant, region and environment in its own file.
+- For sandbox setup, set `CLOVER_SANDBOX=true`, `CLOVER_OAUTH_CLIENT_ID` and `CLOVER_OAUTH_CLIENT_SECRET`, register `http://localhost:8080` as the redirect URI and run `python scripts/get_sandbox_token.py` from the activated environment. The helper checks [OAuth state](https://docs.clover.com/dev/docs/oauth-flows-in-clover) and creates a fresh store. It refuses to overwrite an existing file. Use the resulting merchant ID with `CLOVER_AUTH_MODE=oauth_refresh`.
 
 > **Use a least-privilege token.** Grant only the permission scopes the tools you actually use require (see the table below). A read-only deployment needs no `*_W` scopes at all. Don't reuse a production token in sandbox or vice versa.
 
@@ -151,7 +165,7 @@ Your token must have the following Clover permission scopes:
 | `MERCHANT_R` | `get_merchant_info` |
 | `ORDERS_R` | `list_orders`, `get_order`, `list_open_orders` |
 | `PAYMENTS_R` | `list_payments`, `list_refunds`, `list_credits`, `get_sales_summary`, `get_sales_by_employee`, `get_tips_by_employee`, `get_sales_by_hour` |
-| `ORDERS_R` | …also `get_top_items` |
+| `ORDERS_R` | …also `get_top_items` and the order check in `apply_order_discount` |
 | `INVENTORY_R` | `list_items`, `get_item`, `list_low_stock_items`, `list_categories`, `list_modifiers`, `list_taxes`, `list_discounts`, `list_item_groups`, `list_attributes`, `list_tags` |
 | `INVENTORY_W` | `set_item_price_cents`, `set_item_stock_quantity`, `create_item`, `create_category`, `update_item_name`, `create_modifier_group`, `create_modifier`, `create_tag` |
 | `ORDERS_W` | `create_order`, `add_line_item`, `apply_order_discount` |
@@ -160,20 +174,14 @@ Your token must have the following Clover permission scopes:
 | `EMPLOYEES_R` | `list_employees`, `get_employee`, `list_shifts`, `list_active_shifts`, `list_roles` (optional) |
 | `MERCHANT_R` | …also `list_devices`, `list_tenders`, `list_order_types`, `list_opening_hours`, `list_cash_events`, `list_tip_suggestions`, `get_default_service_charge` |
 
-Read scopes (`*_R`) are probed at startup; the server **warns** about any missing ones (it no longer exits — a hosted server must still start) and the affected tools return a 403 when called. `EMPLOYEES_R` is optional. Write scopes (`*_W`) are **not** probed (a probe would mutate data) — a missing write scope surfaces as a 403 the first time you call that tool. Permission changes on a Clover app require the merchant to reinstall the app.
+Single-merchant stdio checks read permissions at startup and warns if one is missing. Self-hosted HTTP and multi-merchant deployments defer Clover access to an authorized request. Employee access requires `EMPLOYEES_R`. Write permissions are checked when Clover receives a write. A missing permission returns 403. Permission changes on a Clover app require the merchant to reinstall the app.
 
 ## Remote / hosted (v2)
 
 By default this runs locally over stdio for a single merchant. To run it remotely:
 
-- **FastMCP Cloud / Horizon (easiest):** deploy with entrypoint `server.py:mcp`,
-  enable the platform's built-in auth, and set single-merchant Clover env vars.
-  The platform handles OAuth, HTTPS, and transport — no IdP setup, and do **not**
-  set `CLOVER_TRANSPORT`/`CLOVER_AUTH_*` (that path needs an IdP and will fail).
-- **Self-host:** use `server.py:create_server`, which makes clover-mcp an OAuth
-  2.1 **resource server** (validates your IdP's JWTs, publishes Protected Resource
-  Metadata per RFC 9728, routes by token claim) and **refuses to start without an
-  IdP** so it can't run open.
+- **Managed gateway** — enable gateway authentication, prevent direct access to the backend and set `CLOVER_MANAGED_AUTH=true` for `server.py:mcp`. Without this explicit opt-in, the stdio entry point rejects HTTP tool calls.
+- **Self-hosted HTTP** — use `server.py:create_server` or `CLOVER_TRANSPORT=http` with your own issuer, JWKS and public HTTPS URL. JWTs must have an expiration and the expected audience. The default audience includes the endpoint path. Write calls additionally require `clover:write` or the configured `CLOVER_AUTH_WRITE_SCOPE`.
 
 Full setup for both in **[docs/DEPLOY.md](docs/DEPLOY.md)**. How SSO/SAML, SCIM,
 audit, and multi-tenant authorization fit: **[docs/enterprise-identity.md](docs/enterprise-identity.md)**.
@@ -182,13 +190,14 @@ audit, and multi-tenant authorization fit: **[docs/enterprise-identity.md](docs/
 
 `get_sales_summary` makes the accounting explicit so the LLM can explain it:
 
-- **Gross** = sum of `result=SUCCESS` payment amounts. `FAIL`/`AUTH`/uncaptured `PRE_AUTH` are excluded.
+- **Gross** = sum of successful, non-voided payment amounts. `FAIL`/`AUTH`/uncaptured `PRE_AUTH` are excluded.
 - **Refunds** come from the dedicated `/refunds` endpoint (Clover refunds are separate objects with a positive amount, not negative payments). **Voids** are counted from voided payments. Both are reported separately (`refund_count`/`refund_amount`, `void_count`) — never netted into `payment_count`. `net_sales = gross_sales - refund_amount`.
 - **Tips and taxes** are broken out as their own line items.
 - **Service charges** are *not* reported separately: Clover exposes them on the order only as a percentage (no computed amount), and what customers actually paid is already in `gross_sales` via payment totals.
 - **Offline payments** are included; a `note` flags the window when any are present.
 - **Currency** comes from the merchant record, never defaulted.
-- Windows longer than 90 days are split and concatenated transparently.
+- Date-range reports use inclusive UTC dates. In a sales window, `filter_timezone` describes the date boundaries and `timezone` retains the merchant's timezone for display. The API divides payment and order requests into 90-day windows. Split requests longer than 3,660 days. If a page fails or pagination hits its safety limit, the report fails instead of returning partial totals.
+- `get_sales_by_hour` defaults to the current day at the merchant. It queries successive local midnights, including 23- and 25-hour days. Both occurrences of a repeated hour share a bucket. An unavailable timezone falls back to UTC with a note.
 
 ## Development
 
@@ -198,14 +207,18 @@ pytest
 ruff check src/ tests/ scripts/
 ruff format --check src/ tests/ scripts/
 mypy src/clover_mcp/
+python scripts/schema_budget.py --check
+python scripts/benchmark_offline.py
 ```
+
+The offline benchmark uses a fixed synthetic ledger and a 10 ms simulated round trip. It checks results and reports medians over five runs, request counts, peak concurrency and time to first response. It requires no Clover credentials.
 
 Correctness eval + latency/load benchmark against a sandbox:
 `uv run python scripts/benchmark.py` — methodology, results, and failure analysis
 in [docs/eval.md](docs/eval.md).
 
 Architecture (diagrams + module map): [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-Run a 5-minute demo: `uv run python scripts/demo.py` (or the runbook in
+Run a 5-minute demo with one sandbox merchant and `CLOVER_SANDBOX=true` using `uv run python scripts/demo.py` (or the runbook in
 [docs/DEMO.md](docs/DEMO.md)).
 
 ## Observability
@@ -214,8 +227,9 @@ All observability output goes to **stderr** (stdout carries the MCP stdio protoc
 
 - **Audit logging** (on by default) — every write emits one structured JSON line:
   `{"ts":"2026-07-02T…Z","audit":"write","method":"PUT","path":"/items/…","status":200,"merchant":"…"}`.
-  The UTC `ts` records when; in multi-tenant mode a `tenant` field records who.
-  No request bodies or secrets. Disable with `CLOVER_AUDIT_LOG=false`.
+  In multi-merchant mode, `tenant_hash` is a stable pseudonym for the routing key.
+  Treat identifiers and logs as sensitive. Audit records omit bodies, query strings and raw tenant keys.
+  Disable with `CLOVER_AUDIT_LOG=false`.
 - **Latency logging** — set `CLOVER_LATENCY_LOG=true` to emit a `latency_ms` line
   per Clover HTTP call.
 - **Distributed tracing (optional)** — install the OpenTelemetry extra and point it
@@ -230,7 +244,9 @@ All observability output goes to **stderr** (stdout carries the MCP stdio protoc
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for the vulnerability disclosure policy.
+See [security guidance](docs/SECURITY.md) and the [private disclosure policy](SECURITY.md).
+Authorized tools can return customer contact details and merchant-supplied text.
+Sampling tools send selected data to the connected client's model. Check its retention and sharing policy before enabling it.
 
 ## Legal & disclaimer
 

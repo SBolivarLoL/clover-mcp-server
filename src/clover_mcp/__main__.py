@@ -1,9 +1,8 @@
-from clover_mcp.config import load_config
-from clover_mcp.server import mcp
+from clover_mcp.server import _get_config, mcp
 
 
 def main() -> None:
-    config = load_config()
+    config = _get_config()
     if config.transport == "http":
         # Remote/hosted mode. Auth is enforced by the provider wired at server
         # construction (build_auth_provider refuses http without an IdP).

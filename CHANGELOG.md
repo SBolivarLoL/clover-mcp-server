@@ -6,18 +6,33 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Production-readiness hardening — the P0 and P1 items from the readiness review —
-plus the roadmap-completion sprint: two expanded reads, five guarded writes, a
-live sandbox audit of the remaining open roadmap items, and the ROADMAP/README
-reconciliation that followed. 56 tools total (up from 47 in 0.7.0).
+This source checkout contains 56 tools. See the [upgrade checklist](docs/DEPLOY.md#upgrading-an-existing-deployment) before moving an existing deployment.
+
+### Security and migration
+
+- Every mutation now requires interactive approval by default. `CLOVER_REQUIRE_ELICITATION=false` permits trusted clients to send explicit confirmation. Read-only mode blocks write-tool prechecks and prompts while preserving previews.
+- The stdio entry point denies HTTP tool access by default. A managed deployment must set `CLOVER_MANAGED_AUTH=true` behind an authenticating gateway. Self-hosted HTTP validates the expected resource audience and token lifetime, applies FastMCP Host and Origin checks, and requires `clover:write` or `CLOVER_AUTH_WRITE_SCOPE` for writes.
+- Tenant routing defaults to the signed subject. Email routing requires a verified email. Tenant file changes are checked before new calls and dispatch. Each server lifetime owns and closes its merchant clients.
+- The server rechecks access after approval, before OAuth exchanges and on cached client use. Repeated gateway identity headers are refused. Login diagnostics omit the tenant count and composite identity headers.
+- OAuth rotation is serialized per store. Sandbox credentials default to `sandbox-tokens.json`. The sandbox helper checks the callback state, suppresses callback logs and refuses to overwrite an existing store.
+- Upstream error bodies, nested values in scalar fields and HTTPX query logs are restricted. Sampling prompts escape data delimiters and enforce a size budget. Customer-message drafts omit contacts and order history.
+- The registry workflow verifies a pinned publisher archive before extraction.
+- Demo and validation scripts require one sandbox merchant. Seeding checkpoints each parent ID for resumable cleanup. Verify old records manually if they lack a merchant ID.
+
+### Reliability and performance
+
+- Mutations are never automatically replayed. Price, stock, name and duplicate checks serialize locally after approval. Catalogue discounts resolve beyond the first page and send negative fixed amounts. Applying a discount requires an open order. An order change or a catalogue change during the confirmation prompt requires fresh approval.
+- Cold metadata reads share a request. Payment, void and refund streams run concurrently and cancel together on failure. Invalid pages and pagination limits cannot silently produce partial totals. Multi-day reports accept up to 3,660 days.
+- Hourly reports query the merchant's actual local day, including daylight-saving transitions. Shift reports join the merchant-wide listing with employee names. Anomaly detection uses the full refund count and a bounded sample from the same pass.
+- Date-range reports now identify UTC filter boundaries separately. Missing payment results and malformed line-item collections stop aggregation.
+- Added offline benchmarks and protocol tests for the installed stdio command, sampling and the HTTP application.
 
 ### Added
 - **`get_sales_by_employee`**, **`get_tips_by_employee`**, and
   **`get_sales_by_hour`** (`PAYMENTS_R`) — sales attribution, tip-out, and
   merchant-local daypart reporting. Employee names are enriched when
   `EMPLOYEES_R` is available and degrade cleanly to IDs otherwise.
-- Audit lines now carry a UTC `ts`, and (multi-tenant) the resolved `tenant` key,
-  so the write trail records **who acted and when** — not just which merchant.
+- Audit lines carry a UTC `ts` and, in multi-tenant mode, a pseudonymous `tenant_hash`.
 - **`GET /healthz`** — an unauthenticated liveness probe for self-hosted HTTP
   behind a load balancer (the `/mcp` path requires a token). Makes no Clover call.
 - **`get_item(item_id, include=[...])`** — opt-in association expansion:
@@ -61,12 +76,7 @@ reconciliation that followed. 56 tools total (up from 47 in 0.7.0).
   `GET /merchants/{mId}/employees/{employeeId}/timecards` return 405 at every
   level tried. Shifts remain Clover's only time-detail resource; `list_shifts`/
   `list_active_shifts` already cover them, so no new tool was added.
-- **Correction — merchant-level `GET /shifts` does exist.** An earlier audit
-  note claimed there was no merchant-level shifts endpoint; the 2026-07-05 pass
-  found it returns 200 with the same shape as the per-employee endpoint (still
-  no embedded employee name). `list_shifts`/`list_active_shifts` deliberately
-  keep the existing per-employee-iteration implementation, since it already
-  enriches employee names from the iterated employee record.
+- **Merchant-wide shifts** returned 200 during the 2026-07-05 sandbox audit. The current implementation joins those shift records to a paginated employee directory for names.
 - **Void line item stays excluded.** Clover exposes only `DELETE` for this
   resource; repo policy excludes deletes, and no POST/PUT alternative exists.
 - **Item↔modifier-group and tag↔item association writes stay excluded.** The

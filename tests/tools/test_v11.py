@@ -90,13 +90,13 @@ async def test_list_active_shifts_filters_open(
     mock_http.get(_p("/employees")).mock(
         return_value=httpx.Response(200, json={"elements": [{"id": "E1", "name": "Bob"}]})
     )
-    mock_http.get(_p("/employees/E1/shifts")).mock(
+    mock_http.get(_p("/shifts")).mock(
         return_value=httpx.Response(
             200,
             json={
                 "elements": [
-                    {"id": "S1", "inTime": 1, "outTime": 2},  # closed
-                    {"id": "S2", "inTime": 3, "outTime": 0},  # open
+                    {"id": "S1", "inTime": 1, "outTime": 2, "employee": {"id": "E1"}},  # closed
+                    {"id": "S2", "inTime": 3, "outTime": 0, "employee": {"id": "E1"}},  # open
                 ]
             },
         )

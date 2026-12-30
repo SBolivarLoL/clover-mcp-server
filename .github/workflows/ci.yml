@@ -41,5 +41,8 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy src/clover_mcp/
 
+      - name: Check MCP tool schema budget
+        run: uv run python scripts/schema_budget.py --check
+
       - name: Test (pytest)
         run: uv run pytest tests/ -v --tb=short --cov=src/clover_mcp --cov-report=term-missing --cov-fail-under=85

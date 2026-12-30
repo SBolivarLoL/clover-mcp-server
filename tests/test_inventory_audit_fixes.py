@@ -26,7 +26,7 @@ async def test_fractional_stock_does_not_match_integer_expectation(
         return_value=httpx.Response(200, json={"quantity": 10.9})
     )
 
-    result = await set_item_stock_quantity(client, "I", 20, 10)
+    result = await set_item_stock_quantity(client, "I", 20, 10, confirm=True)
 
     assert result["ok"] is False
     assert result["reason"] == "optimistic_lock_mismatch"
@@ -46,7 +46,7 @@ async def test_integral_float_stock_matches_integer_expectation(
     )
     mock_http.get(f"{BASE}/items/I").mock(return_value=httpx.Response(200, json=ITEM))
 
-    result = await set_item_stock_quantity(client, "I", 20, 10)
+    result = await set_item_stock_quantity(client, "I", 20, 10, confirm=True)
 
     assert result["ok"] is True
     assert result["item"]["stock_quantity"] == 20
@@ -61,7 +61,7 @@ async def test_invalid_stock_quantity_refuses_without_write(
         return_value=httpx.Response(200, json={"quantity": quantity})
     )
 
-    result = await set_item_stock_quantity(client, "I", 20, 10)
+    result = await set_item_stock_quantity(client, "I", 20, 10, confirm=True)
 
     assert result["ok"] is False
     assert result["reason"] == "optimistic_lock_mismatch"
@@ -75,7 +75,7 @@ async def test_empty_price_success_reports_new_price_and_preserves_snapshot(
     mock_http.get(f"{BASE}/items/I").mock(return_value=httpx.Response(200, json=ITEM))
     mock_http.put(f"{BASE}/items/I").mock(return_value=httpx.Response(200))
 
-    result = await set_item_price_cents(client, "I", 200, 100)
+    result = await set_item_price_cents(client, "I", 200, 100, confirm=True)
 
     assert result["ok"] is True
     assert result["item"]["price"] == 200
@@ -92,7 +92,7 @@ async def test_price_response_value_wins_over_requested_overlay(
         return_value=httpx.Response(200, json={**ITEM, "price": 225})
     )
 
-    result = await set_item_price_cents(client, "I", 200, 100)
+    result = await set_item_price_cents(client, "I", 200, 100, confirm=True)
 
     assert result["item"]["price"] == 225
 

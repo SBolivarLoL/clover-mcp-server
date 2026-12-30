@@ -17,13 +17,27 @@ ponytail: no hard OTel dependency; spans only when the operator opts in.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
+
+# HTTPX's INFO request messages include the full URL. Clover customer searches
+# put email addresses and phone numbers in query strings. Suppress those messages
+# only within our request context, preserving unrelated HTTPX callers' logs.
+_clover_request = ContextVar("clover_request", default=False)
+
+
+def _outside_clover_request(_record: logging.LogRecord) -> bool:
+    return not _clover_request.get()
+
+
+logging.getLogger("httpx").addFilter(_outside_clover_request)
 
 
 def _import_otel_trace() -> Any:
@@ -41,7 +55,10 @@ _OTEL_TRACE: Any = _import_otel_trace()
 
 
 def _truthy(name: str, default: str) -> bool:
-    return os.getenv(name, default).strip().lower() in ("1", "true", "yes")
+    value = os.getenv(name, default).strip().lower()
+    if value in ("0", "false", "no", "off"):
+        return False
+    return value in ("1", "true", "yes", "on") or default == "true"
 
 
 def audit_enabled() -> bool:
@@ -74,7 +91,8 @@ def note(event: str, **fields: Any) -> None:
 
     For events an operator should always see regardless of audit/latency toggles —
     e.g. a pagination safety cap firing. Same rules: non-sensitive fields only."""
-    _emit({"note": event, **fields})
+    with suppress(Exception):
+        _emit({"note": event, **fields})
 
 
 def _tracer() -> Any:
@@ -92,25 +110,32 @@ async def traced(name: str, **attrs: Any) -> AsyncIterator[Any]:
     exception type on the latency line if the body raises, then re-raises.
     """
     start = time.perf_counter()
-    tracer = _tracer()
+    cleanup = ExitStack()
+    span = None
     error: str | None = None
-    cm = tracer.start_as_current_span(name) if tracer is not None else None
-    span = cm.__enter__() if cm is not None else None
-    if span is not None:
-        for key, value in attrs.items():
-            with suppress(Exception):  # attribute typing is best-effort
+    with suppress(Exception):
+        tracer = _tracer()
+        if tracer is not None:
+            span = cleanup.enter_context(tracer.start_as_current_span(name))
+            for key, value in attrs.items():
                 span.set_attribute(str(key), value)
+
+    marker = _clover_request.set(True)
     try:
         yield span
-    except Exception as exc:  # record then re-raise; observability never swallows
+    except BaseException as exc:
         error = type(exc).__name__
         raise
     finally:
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
-        if cm is not None:
-            cm.__exit__(None, None, None)
-        if latency_enabled():
-            line: dict[str, Any] = {"latency_ms": duration_ms, "op": name, **attrs}
-            if error:
-                line["error"] = error
-            _emit(line)
+        _clover_request.reset(marker)
+        # Exporter failures and a closed stderr stream cannot change whether a
+        # mutation succeeded. Do not pass the request exception to external code.
+        with suppress(Exception):
+            cleanup.close()
+        with suppress(Exception):
+            if latency_enabled():
+                duration_ms = round((time.perf_counter() - start) * 1000, 2)
+                line: dict[str, Any] = {"latency_ms": duration_ms, "op": name, **attrs}
+                if error:
+                    line["error"] = error
+                _emit(line)

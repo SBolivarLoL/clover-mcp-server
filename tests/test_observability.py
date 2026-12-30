@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 
@@ -101,10 +102,9 @@ async def test_client_audits_writes(
 async def test_client_audit_includes_tenant_when_set(
     test_config, mock_http: respx.Router, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
-    """In multi-tenant mode the resolved tenant key is recorded on the write —
-    the audit trail answers "who", not just "which merchant"."""
+    """Correlate writes without copying the full identity into operator logs."""
     monkeypatch.setenv("CLOVER_AUDIT_LOG", "true")
-    client = CloverClient(test_config, tenant="acme-co")
+    client = CloverClient(test_config, tenant="owner@example.org")
     path = f"/v3/merchants/{TEST_MERCHANT_ID}/items"
     mock_http.post(path).mock(return_value=httpx.Response(200, json={"id": "I1"}))
     await client.post("/items", json={"name": "x", "price": 100})
@@ -112,7 +112,8 @@ async def test_client_audit_includes_tenant_when_set(
     audits = [
         json.loads(line) for line in capsys.readouterr().err.splitlines() if '"audit"' in line
     ]
-    assert audits[-1]["tenant"] == "acme-co"
+    assert audits[-1]["tenant_hash"] == hashlib.sha256(b"owner@example.org").hexdigest()[:24]
+    assert "owner@example.org" not in str(audits)
 
 
 @pytest.mark.asyncio
@@ -127,8 +128,9 @@ async def test_iterate_caps_pages_and_emits_note(
         return_value=httpx.Response(200, json={"elements": [{"id": "a"}, {"id": "b"}]})
     )
     seen = 0
-    async for _ in client.iterate("/items", limit=2, max_pages=3):
-        seen += 1
+    with pytest.raises(ValueError, match="pagination limit"):
+        async for _ in client.iterate("/items", limit=2, max_pages=3):
+            seen += 1
     await client.close()
 
     assert seen == 6  # 3 pages × 2 rows, then stop
@@ -146,3 +148,45 @@ async def test_client_does_not_audit_reads(
     mock_http.get(path).mock(return_value=httpx.Response(200, json={"elements": []}))
     await client.get("/items")
     assert '"audit"' not in capsys.readouterr().err
+
+
+async def test_customer_filter_not_in_httpx_logs(client, mock_http, caplog, monkeypatch, capsys):
+    import logging
+
+    from clover_mcp.tools.customers import search_customers
+
+    monkeypatch.setenv("CLOVER_LATENCY_LOG", "true")
+    mock_http.get(f"/v3/merchants/{TEST_MERCHANT_ID}/customers").respond(200, json={"elements": []})
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        await search_customers(client, email="unique-search@example.com")
+        logging.getLogger("httpx").info("unrelated request")
+    assert "unrelated request" in caplog.text
+    assert "unique-search" not in caplog.text + capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["enter", "exit"])
+async def test_observability_failures_do_not_invalidate_accepted_write(
+    client, mock_http, monkeypatch, failure
+):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    from clover_mcp import observability
+
+    @contextmanager
+    def broken_span(name):
+        if failure == "enter":
+            raise RuntimeError("failed to enter")
+        yield Mock()
+        raise RuntimeError("failed to exit")
+
+    monkeypatch.setattr(observability, "_tracer", lambda: Mock(start_as_current_span=broken_span))
+    monkeypatch.setenv("CLOVER_LATENCY_LOG", "true")
+    monkeypatch.setattr(observability, "_emit", Mock(side_effect=OSError("closed")))
+    write = mock_http.post(f"/v3/merchants/{TEST_MERCHANT_ID}/items").respond(200, json={"id": "I"})
+    assert await client.post("/items", json={"price": 100}) == {"id": "I"}
+    assert write.call_count == 1
+
+    with pytest.raises(ValueError, match="original"):
+        async with traced("check"):
+            raise ValueError("original")

@@ -2,8 +2,7 @@
 
 clover-mcp is a FastMCP server with strict separation of concerns: each module
 does one job (see [CLAUDE.md](../CLAUDE.md)). Tools are thin orchestrators —
-**validate → call the client → shape the response** — and everything sensitive is
-removed by an allowlist before it leaves the process.
+**validate → call the client → shape the response** — and each tool returns only its allowed fields. Authorized responses can still contain personal data.
 
 ## System diagram
 
@@ -63,14 +62,20 @@ sequenceDiagram
     participant API as Clover API
 
     C->>S: set_item_price_cents(item, new, expected)
-    S->>S: validate bounds + optimistic-lock pre-check (GET current)
+    S->>S: validate bounds and check write permissions
     S->>G: confirm_write(...)
-    G-->>C: elicit "apply?" (or confirm=True)
+    G-->>C: request approval (interactive by default)
     C-->>G: accept
+    G->>K: recheck the current identity and write grant
+    S->>K: acquire the client write lock and GET the current price
+    K->>API: GET /items/{id}
+    API-->>K: current price
+    S->>S: refuse if the expected price differs
     S->>K: PUT /items/{id}
-    K->>O: traced("clover.http") + audit("write", status)
-    K->>API: PUT (never retried on 5xx)
-    API-->>K: 200 (or verbatim error)
+    K->>K: recheck authority and the write budget
+    K->>API: PUT once
+    API-->>K: status and response
+    K->>O: audit method, path and status
     K-->>S: shaped item
     S-->>C: {ok, item}
 ```
@@ -82,7 +87,9 @@ sequenceDiagram
 | `config.py` | env, numeric/range validation, region→URL | make HTTP calls |
 | `auth.py` | token lifecycle, refresh, atomic 0600 store (file I/O off-loop) | business logic |
 | `remote.py` | OAuth resource server, validated fail-closed tenant routing | know about resources |
-| `client.py` | HTTP transport, retries, pagination | know Clover resources |
+| `client.py` | HTTP transport, read retries, pagination, write limits | implement business logic |
+| `runtime.py` | manage client lifetimes, recheck grants, probe permissions | register tools |
+| `validation.py` | check resource IDs and page bounds | make network calls |
 | `shaping.py` | allowlist projection, PII removal | know tools or auth |
 | `windowing.py` | date chunking, ms conversion | know HTTP |
 | `formatting.py` | money & time display | know the API |
@@ -93,14 +100,18 @@ sequenceDiagram
 
 ## Key design choices
 
-- **Allowlist, not denylist.** Shapers keep only named fields, so a new sensitive
+- **Response allowlists.** Shapers keep only named fields, so a new sensitive
   Clover field can't leak by default — enforced by a contract test and re-checked
   on live data by the [eval](eval.md).
 - **Writes are a privilege.** Every write has `dry_run`, input validation, and
-  confirmation. Updates add an explicit id and expected-current pre-check;
-  creates add duplicate/parent checks where applicable. Writes are never retried
-  on 5xx. No payment capture / refund / delete.
-- **Auth at the edge, tenant from the token.** In multi-tenant mode the merchant
+  confirmation. Price, stock and name changes check the expected value, and
+  creates add duplicate/parent checks where applicable. Only reads can be
+  retried automatically. A write can have an unknown outcome after a disconnect.
+  Self-hosted HTTP requires a live token on every Clover request. The server
+  rechecks write scope after approval and before dispatch. It checks the grant
+  again after waiting on a token-store lock. Once a single-use exchange has
+  started, cancellation still allows its result to be saved.
+- **Tenant selection.** In multi-tenant mode the merchant
   is derived from the validated identity, never a client-supplied value; header
   routing is fail-closed until verified (see [SECURITY.md](SECURITY.md)).
 - **Tenant configuration is validated at resolution time.** Tenant auth mode,
@@ -109,6 +120,5 @@ sequenceDiagram
   from silently changing environments or sending empty credentials.
 - **OAuth refresh does not block request scheduling on disk.** Cross-process
   `flock` serializes single-use refresh-token rotation, while token-store reads
-  and atomic writes run in worker threads.
-- **Observability is opt-in and free when off.** OTel spans only when an exporter
-  is configured; audit/latency are structured stderr lines.
+  and atomic writes during refresh run in worker threads. Guards are per token store.
+- **Audit logging** is enabled by default. Latency events and OpenTelemetry export are optional.

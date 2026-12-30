@@ -350,3 +350,31 @@ def test_merchant_shaped_cleanly() -> None:
     assert out["owner"] == {"id": "OWNER1"}
     assert "href" not in out["address"]
     assert out["address"]["city"] == "Boston"
+
+
+def test_unexpected_objects_in_scalar_fields_cannot_widen_the_allowlist():
+    nested = {"token": "nested-secret", "pan": "nested-secret"}
+    for payload in (
+        shape_merchant({"merchantPlan": nested, "owner": {"id": nested}}),
+        shape_order(
+            {
+                "employee": {"id": nested},
+                "customers": [{"id": nested}],
+                "lineItems": [{"item": {"id": nested}, "price": nested}],
+            }
+        ),
+        shape_payment({"tender": {"label": nested, "id": nested}, "note": [nested]}),
+        shape_customer(
+            {
+                "firstName": nested,
+                "emailAddresses": [{"emailAddress": nested}],
+                "phoneNumbers": None,
+            }
+        ),
+        shape_employee({"role": {"id": "R", "name": "Staff", "pin": "nested-secret"}}),
+        shape_item({"itemStock": {"quantity": nested}, "categories": [{"id": nested}]}),
+        shape_order_discount({"discType": nested, "discount": {"id": nested}}),
+        shape_modifier_group({"modifiers": {"elements": None}}),
+    ):
+        _assert_no_banned(payload)
+        assert "nested-secret" not in str(payload)

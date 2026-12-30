@@ -42,24 +42,27 @@ class NoElicitCtx:
 
 
 @pytest.mark.asyncio
-async def test_confirm_explicit_override() -> None:
-    assert await confirm_write(None, "x", confirm=True) == (True, "explicit_confirm")
+async def test_confirm_explicit_override(client: CloverClient) -> None:
+    assert await confirm_write(client, None, "x", confirm=True) == (True, "explicit_confirm")
 
 
 @pytest.mark.asyncio
-async def test_confirm_no_context_fails_closed() -> None:
-    assert await confirm_write(None, "x", confirm=False) == (False, "no_context")
+async def test_confirm_no_context_fails_closed(client: CloverClient) -> None:
+    assert await confirm_write(client, None, "x", confirm=False) == (False, "no_context")
 
 
 @pytest.mark.asyncio
-async def test_confirm_elicit_accept_and_decline() -> None:
-    assert await confirm_write(AcceptCtx(), "x", confirm=False) == (True, "elicited_accept")  # type: ignore[arg-type]
-    assert await confirm_write(DeclineCtx(), "x", confirm=False) == (False, "elicited_declined")  # type: ignore[arg-type]
+async def test_confirm_elicit_accept_and_decline(client: CloverClient) -> None:
+    assert await confirm_write(client, AcceptCtx(), "x", confirm=False) == (True, "elicited_accept")  # type: ignore[arg-type]
+    assert await confirm_write(client, DeclineCtx(), "x", confirm=False) == (
+        False,
+        "elicited_declined",
+    )  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
-async def test_confirm_elicit_unsupported_fails_closed() -> None:
-    assert await confirm_write(NoElicitCtx(), "x", confirm=False) == (  # type: ignore[arg-type]
+async def test_confirm_elicit_unsupported_fails_closed(client: CloverClient) -> None:
+    assert await confirm_write(client, NoElicitCtx(), "x", confirm=False) == (  # type: ignore[arg-type]
         False,
         "elicitation_unsupported",
     )

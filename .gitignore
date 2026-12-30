@@ -21,6 +21,11 @@ uv.lock
 !server.json
 !scripts/schema_budget.baseline.json
 
+# Unfinished credential or sandbox-state writes
+.tokens-*
+.seed-*
+*.json.lock
+
 # token store
 ~/.config/clover-mcp/
 

@@ -190,7 +190,7 @@ async def test_apply_order_discount_catalogue_amount_path(
         return_value=httpx.Response(200, json=DISCOUNTS_CATALOGUE)
     )
     post_route = mock_http.post(f"{BASE}/orders/O1/discounts").mock(
-        return_value=httpx.Response(200, json={"id": "D3", "name": "Fixed Off", "amount": 200})
+        return_value=httpx.Response(200, json={"id": "D3", "name": "Fixed Off", "amount": -200})
     )
     result = await apply_order_discount(
         client,
@@ -205,7 +205,7 @@ async def test_apply_order_discount_catalogue_amount_path(
     payload = _json.loads(post_route.calls.last.request.content)
     assert payload["discount"] == {"id": "CATDISC2"}
     assert payload["name"] == "Fixed Off"
-    assert payload["amount"] == 200
+    assert payload["amount"] == -200
 
 
 @pytest.mark.asyncio
