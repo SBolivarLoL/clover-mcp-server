@@ -43,10 +43,18 @@ async def search_customers(
     Requires CUSTOMERS_R permission.
     """
     validate_page(limit)
-    params: dict[str, Any] = {
-        "limit": limit,
-        "expand": _EXPAND_DEFAULT,
-    }
+    params: dict[str, Any] = {"limit": limit}
+    # A narrow lookup (e.g. only IDs) need not pull contact details from Clover.
+    if not fields:
+        params["expand"] = _EXPAND_DEFAULT
+    else:
+        contacts = [
+            source
+            for target, source in (("emails", "emailAddresses"), ("phones", "phoneNumbers"))
+            if target in fields
+        ]
+        if contacts:
+            params["expand"] = ",".join(contacts)
 
     if phone:
         params["filter"] = f"phoneNumber={phone}"

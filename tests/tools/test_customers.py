@@ -499,3 +499,20 @@ async def test_override_duplicate_is_not_approval(client, mock_http):
     result = await create_customer(client, "Jane", "Doe", confirm_duplicate=True)
     assert result["reason"] == "confirmation_required"
     assert not mock_http.calls
+
+
+@pytest.mark.parametrize(
+    ("fields", "expand"),
+    [
+        (["id"], None),
+        (["firstName", "emails"], "emailAddresses"),
+        (["phones"], "phoneNumbers"),
+        (None, "emailAddresses,phoneNumbers"),
+    ],
+)
+async def test_field_projection_requests_only_the_contact_details_needed(
+    client, mock_http, fields, expand
+):
+    route = mock_http.route(method="GET").respond(200, json={"elements": []})
+    await search_customers(client, fields=fields)
+    assert route.calls.last.request.url.params.get("expand") == expand
