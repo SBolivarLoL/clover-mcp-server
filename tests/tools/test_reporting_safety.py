@@ -85,16 +85,18 @@ async def test_local_midnight_to_midnight_over_dst(client, mock_http, day, utc_s
 
 async def test_summary_refunds_are_counted_once_beyond_sample(client, mock_http):
     mock_http.get(BASE).respond(200, json=MERCHANT)
-    mock_http.get(BASE + "/payments").respond(
-        200,
-        json={
-            "elements": [
-                {"result": "SUCCESS", "amount": 10_000, "tipAmount": None},
-                {"result": "SUCCESS", "amount": 500, "voided": True},
-                {"result": "FAIL", "amount": 999, "voided": False},
-            ]
-        },
-    )
+
+    def payments(request):
+        rows = [
+            {"result": "SUCCESS", "amount": 10_000, "tipAmount": None},
+            {"result": "SUCCESS", "amount": 500, "voided": True},
+            {"result": "FAIL", "amount": 999, "voided": False},
+        ]
+        if "voided=true" in request.url.params.get_list("filter"):
+            rows = [row for row in rows if row.get("voided")]
+        return httpx.Response(200, json={"elements": rows})
+
+    mock_http.get(BASE + "/payments").mock(side_effect=payments)
     refunds = mock_http.get(BASE + "/refunds").respond(
         200, json={"elements": [{"id": f"R{i}", "amount": 10} for i in range(75)]}
     )
@@ -106,6 +108,9 @@ async def test_summary_refunds_are_counted_once_beyond_sample(client, mock_http)
     assert len(data["refunds"]) == 40
     assert refunds.call_count == 1
     assert summary["payment_count"] == 1
+    assert summary["void_count"] == 1
+    assert summary["window"]["filter_timezone"] == "UTC"
+    assert summary["window"]["timezone"] == MERCHANT["timezone"]
     assert summary["net_sales"]["amount"] == 9250
     assert summary["tips_collected"]["amount"] == 0
 
@@ -228,3 +233,28 @@ async def test_concurrent_cold_metadata_reads_share_one_request(client: CloverCl
     route = mock_http.get(BASE).mock(side_effect=reply)
     assert await asyncio.gather(*(client.merchant_currency() for _ in range(20))) == ["USD"] * 20
     assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "payment",
+    [
+        {"amount": 100},
+        {"result": None, "amount": 100},
+        {"result": "SUCCESS", "voided": "false", "amount": 100},
+    ],
+)
+async def test_incomplete_payment_status_cannot_be_silently_dropped(client, mock_http, payment):
+    mock_http.get(BASE).respond(200, json=MERCHANT)
+    mock_http.get(BASE + "/payments").respond(200, json={"elements": [payment]})
+    with pytest.raises(ValueError, match="payment"):
+        await get_sales_by_employee(client)
+
+
+@pytest.mark.parametrize("bad", [{"elements": [None]}, "unknown", {"elements": "truncated"}])
+async def test_malformed_line_items_cannot_produce_a_partial_ranking(client, mock_http, bad):
+    mock_http.get(BASE).respond(200, json=MERCHANT)
+    mock_http.get(BASE + "/orders").respond(
+        200, json={"elements": [{"state": "paid", "lineItems": bad}]}
+    )
+    with pytest.raises(ValueError):
+        await get_top_items(client)

@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from clover_mcp.client import CloverClient, gather_reads
+from clover_mcp.client import CloverClient, gather_reads, page_elements
 from clover_mcp.errors import CloverAPIError
 from clover_mcp.formatting import format_money
 from clover_mcp.shaping import project, shape_credit, shape_employee, shape_payment, shape_refund
@@ -65,7 +65,12 @@ async def _payment_rows(
 ) -> AsyncIterator[dict[str, Any]]:
     filters = [f"createdTime>={start_ms}", f"createdTime<={end_ms}", "result=SUCCESS"]
     async for row in client.iterate("/payments", limit=limit, filter=filters):
-        if row.get("result") == "SUCCESS" and not row.get("voided"):
+        result = row.get("result")
+        if not isinstance(result, str) or not result.strip():
+            raise ValueError("Missing payment result. Cannot verify successful sales.")
+        if not isinstance(row.get("voided", False), bool):
+            raise ValueError("Invalid payment void status. Cannot verify successful sales.")
+        if result == "SUCCESS" and not row.get("voided"):
             yield row
 
 
@@ -150,7 +155,12 @@ async def get_sales_summary(
                 "voided=true",
             ]
             async for raw in client.iterate("/payments", limit=100, filter=filters):
-                if raw.get("voided", True):
+                # Clover can omit an optional flag on a filtered response.
+                # Reject malformed flags instead of counting e.g. the string "false".
+                voided = raw.get("voided", True)
+                if not isinstance(voided, bool):
+                    raise ValueError("Invalid payment void status. Cannot verify void count.")
+                if voided:
                     void_count += 1
 
     async def refunds() -> None:
@@ -178,6 +188,7 @@ async def get_sales_summary(
             "from": d_from.isoformat(),
             "to": d_to.isoformat(),
             "timezone": timezone,
+            "filter_timezone": "UTC",
         },
         "currency": currency,
         "gross_sales": _money(gross_cents, currency),
@@ -233,15 +244,11 @@ async def get_top_items(
         async for order in client.iterate("/orders", limit=100, expand="lineItems", **params):
             if order.get("state") in ("open", "refunded", "voided", "cancelled"):
                 continue
-            line_items = order.get("lineItems", {})
-            elements = line_items.get("elements", []) if isinstance(line_items, dict) else []
-            for li in elements:
-                if (
-                    not isinstance(li, dict)
-                    or li.get("refunded")
-                    or li.get("exchanged")
-                    or li.get("isRevenue") is False
-                ):
+            line_items = order.get("lineItems", {"elements": []})
+            if not isinstance(line_items, dict):
+                raise ValueError("Invalid order line items. Cannot verify sales by item.")
+            for li in page_elements(line_items):
+                if li.get("refunded") or li.get("exchanged") or li.get("isRevenue") is False:
                     continue
                 name = li.get("name")
                 if not isinstance(name, str) or not name:
@@ -257,7 +264,7 @@ async def get_top_items(
     ]
 
     return {
-        "window": {"from": d_from.isoformat(), "to": d_to.isoformat()},
+        "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "filter_timezone": "UTC"},
         "currency": currency,
         "items": items,
         "count": len(items),
@@ -435,7 +442,12 @@ async def get_sales_by_employee(
     ]
 
     result: dict[str, Any] = {
-        "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "timezone": timezone},
+        "window": {
+            "from": d_from.isoformat(),
+            "to": d_to.isoformat(),
+            "timezone": timezone,
+            "filter_timezone": "UTC",
+        },
         "currency": currency,
         "by_employee": by_employee,
         "payment_count": sum(count for _, count in grouped.values()),
@@ -480,7 +492,12 @@ async def get_tips_by_employee(
     total_tips = sum(total for total, _count in grouped.values())
 
     result: dict[str, Any] = {
-        "window": {"from": d_from.isoformat(), "to": d_to.isoformat(), "timezone": timezone},
+        "window": {
+            "from": d_from.isoformat(),
+            "to": d_to.isoformat(),
+            "timezone": timezone,
+            "filter_timezone": "UTC",
+        },
         "currency": currency,
         "by_employee": by_employee,
         "total_tips": _money(total_tips, currency),
