@@ -49,7 +49,7 @@ MCP server for the Clover POS REST API — gives AI assistants (Claude, Cursor, 
 | `create_customer` / `update_customer` | write | email and phone duplicate checks on create, preview and approval for both |
 | `create_item` / `create_category` / `create_order` / `add_line_item` | write | guarded: `dry_run` + confirm before writing |
 | `set_item_price_cents` / `set_item_stock_quantity` / `update_item_name` | write | expected-value check, bounds, preview and approval |
-| `apply_order_discount` | write | exactly one of `percentage` / `amount_cents` / `catalogue_discount_id`; negates positive `amount_cents` to Clover's required negative wire value; catalogue path resolves name+value client-side; `dry_run` preview includes a client-computed line-item subtotal |
+| `apply_order_discount` | write | exactly one of `percentage` / `amount_cents` / `catalogue_discount_id`; negates positive `amount_cents` to Clover's required negative wire value; requires an open order, previews the line-item subtotal and existing discounts, then rechecks the order after approval |
 | `create_modifier_group` / `create_modifier` / `create_tag` | write | dup-guard (group/tag) or parent pre-check (modifier); guarded: `dry_run` + confirm before writing |
 
 Every tool carries MCP behaviour annotations (`readOnlyHint` / `destructiveHint` / `idempotentHint`) so clients can parallelize reads and prompt before writes.
@@ -165,7 +165,7 @@ Your token must have the following Clover permission scopes:
 | `MERCHANT_R` | `get_merchant_info` |
 | `ORDERS_R` | `list_orders`, `get_order`, `list_open_orders` |
 | `PAYMENTS_R` | `list_payments`, `list_refunds`, `list_credits`, `get_sales_summary`, `get_sales_by_employee`, `get_tips_by_employee`, `get_sales_by_hour` |
-| `ORDERS_R` | …also `get_top_items` |
+| `ORDERS_R` | …also `get_top_items` and the order check in `apply_order_discount` |
 | `INVENTORY_R` | `list_items`, `get_item`, `list_low_stock_items`, `list_categories`, `list_modifiers`, `list_taxes`, `list_discounts`, `list_item_groups`, `list_attributes`, `list_tags` |
 | `INVENTORY_W` | `set_item_price_cents`, `set_item_stock_quantity`, `create_item`, `create_category`, `update_item_name`, `create_modifier_group`, `create_modifier`, `create_tag` |
 | `ORDERS_W` | `create_order`, `add_line_item`, `apply_order_discount` |

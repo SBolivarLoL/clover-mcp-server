@@ -889,8 +889,8 @@ async def apply_order_discount(
     or catalogue_discount_id must be given. Catalogue discounts are resolved
     client-side (name + percentage/amount fetched from list_discounts and sent
     inline). Previews on dry_run (includes current discounts + a client-computed
-    line-item subtotal — Clover has no computed order total); confirms via MCP
-    elicitation by default before writing. Requires ORDERS_W.
+    line-item subtotal). Requires an open order. Rechecks the order after
+    approval and refuses if it changed. Requires ORDERS_R and ORDERS_W.
     """
     return await _apply_order_discount(
         _get_client(),

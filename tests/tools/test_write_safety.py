@@ -140,3 +140,90 @@ async def test_combined_inventory_filters_remain_separate(client, mock_http):
         "name=Tea & Cake",
         "categoryId=C",
     ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "paid"},
+        {"discounts": {"elements": [{"name": "Another", "percentage": 20}]}},
+        {"lineItems": {"elements": [{"id": "L2", "name": "Other", "price": 500}]}},
+    ],
+)
+async def test_discount_is_bound_to_the_previewed_order(client, mock_http, change):
+    from tests.tools.test_writes import AcceptCtx
+
+    before = {
+        "id": "O",
+        "state": "open",
+        "lineItems": {"elements": [{"id": "L1", "name": "Tea", "price": 500}]},
+    }
+    mock_http.get(BASE + "/orders/O").mock(
+        side_effect=[
+            httpx.Response(200, json=before),
+            httpx.Response(200, json={**before, **change}),
+        ]
+    )
+    ctx = AcceptCtx()
+    result = await apply_order_discount(client, ctx, "O", percentage=10)
+    assert "10%" in ctx.last_message and "500 cents" in ctx.last_message
+    assert result["reason"] == "order_changed"
+    assert [call.request.method for call in mock_http.calls] == ["GET", "GET"]
+
+
+async def test_discount_catalogue_change_during_approval_is_refused(client, mock_http):
+    from tests.tools.test_writes import AcceptCtx
+
+    mock_http.get(BASE + "/orders/O").respond(200, json={"id": "O", "state": "open"})
+    mock_http.get(BASE + "/discounts").mock(
+        side_effect=[
+            httpx.Response(200, json={"elements": [{"id": "D", "percentage": value}]})
+            for value in (5, 50)
+        ]
+    )
+    result = await apply_order_discount(client, AcceptCtx(), "O", catalogue_discount_id="D")
+    assert result["reason"] == "catalogue_discount_changed"
+    assert all(call.request.method == "GET" for call in mock_http.calls)
+
+
+@pytest.mark.parametrize("record", [{"id": "O"}, {"id": "O", "state": "unknown"}])
+async def test_unverified_open_state_cannot_be_discounted(client, mock_http, record):
+    mock_http.get(BASE + "/orders/O").respond(200, json=record)
+    result = await apply_order_discount(client, None, "O", percentage=10, confirm=True)
+    assert result["reason"] == "order_not_open" and len(mock_http.calls) == 1
+
+
+async def test_concurrent_approvals_cannot_silently_stack_discounts(client, mock_http):
+    from fastmcp.server.elicitation import AcceptedElicitation
+
+    from clover_mcp.tools.orders import get_order
+
+    records = {
+        key: {"id": key, "state": "open", "discounts": {"elements": []}}
+        for key in ("O", "neighbor")
+    }
+    ready = asyncio.Barrier(2)
+
+    class ApproveTogether:
+        async def elicit(self, *args, **kwargs):
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            return AcceptedElicitation(data=None)
+
+    async def save(request):
+        await asyncio.sleep(0)  # allow competing tasks to attempt a second write
+        data = {"id": "D", **json.loads(request.content)}
+        records["O"]["discounts"]["elements"].append(data)
+        return httpx.Response(200, json=data)
+
+    mock_http.route(method="GET").mock(
+        side_effect=lambda r: httpx.Response(200, json=records[r.url.path.split("/")[-1]])
+    )
+    post = mock_http.post(BASE + "/orders/O/discounts").mock(side_effect=save)
+    outcomes = await asyncio.gather(
+        *(apply_order_discount(client, ApproveTogether(), "O", percentage=10) for _ in range(2))
+    )
+    assert sum(result["ok"] for result in outcomes) == 1
+    assert [r.get("reason") for r in outcomes if not r["ok"]] == ["order_changed"]
+    assert post.call_count == 1
+    assert (await get_order(client, "O"))["discounts"] == [{"percentage": 10}]
+    assert (await get_order(client, "neighbor"))["discounts"] == []

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from clover_mcp.client import CloverClient
+from clover_mcp.client import CloverClient, page_elements
 from clover_mcp.confirm import confirm_write, confirmation_required
 from clover_mcp.shaping import (
     _shape_line_item,
@@ -103,8 +103,14 @@ async def get_order(
         f"/orders/{order_id}",
         expand="lineItems.modifications,lineItems.discounts,payments,discounts",
     )
-    if "id" in raw and raw["id"] != order_id:
+    if raw.get("id") != order_id:
         raise ValueError("Clover returned a different order than requested.")
+    # Never allow a malformed expansion to look like an empty order preview.
+    for field in ("lineItems", "discounts", "payments"):
+        if field in raw:
+            if not isinstance(raw[field], dict):
+                raise ValueError("Invalid order detail. Cannot verify the order.")
+            page_elements(raw[field])
     return shape_order(raw)
 
 
@@ -200,11 +206,19 @@ async def add_line_item(
     if not approved:
         return confirmation_required(how)
 
-    raw = await client.post(path, json=body)
+    async with client.write_lock:
+        raw = await client.post(path, json=body)
     return {"ok": True, "line_item": _shape_line_item(raw)}
 
 
 _DISCOUNT_AMOUNT_MAX = 100_000_000  # $1 000 000.00 in cents
+
+
+async def _catalogue_discount(client: CloverClient, discount_id: str) -> dict[str, Any] | None:
+    async for discount in client.iterate("/discounts"):
+        if discount.get("id") == discount_id:
+            return shape_discount(discount)
+    return None
 
 
 async def apply_order_discount(
@@ -274,14 +288,7 @@ async def apply_order_discount(
     # Pre-check: fetch the order for a diff-style preview. Clover computes no
     # order total server-side, so we sum lineItems[].price ourselves and say so.
     order = await get_order(client, order_id)
-    if order.get("state") in {
-        "paid",
-        "refunded",
-        "partially_refunded",
-        "closed",
-        "voided",
-        "cancelled",
-    }:
+    if order.get("state") != "open":
         return {
             "ok": False,
             "reason": "order_not_open",
@@ -294,12 +301,9 @@ async def apply_order_discount(
     current_discounts = order.get("discounts", [])
 
     body: dict[str, Any] = {}
+    match = None
     if catalogue_discount_id is not None:
-        match = None
-        async for discount in client.iterate("/discounts"):
-            if discount.get("id") == catalogue_discount_id:
-                match = shape_discount(discount)
-                break
+        match = await _catalogue_discount(client, catalogue_discount_id)
         if match is None:
             return {
                 "ok": False,
@@ -359,11 +363,36 @@ async def apply_order_discount(
             "preview": preview,
         }
 
-    approved, how = await confirm_write(
-        client, ctx, f"Apply discount to order {order_id}: {body}?", confirm=confirm
+    value = f"{body['percentage']}%" if "percentage" in body else f"{-body['amount']} cents"
+    label = f" {body['name']!r}" if body.get("name") else ""
+    prompt = (
+        f"Apply a {value} discount{label} to order {order_id}? "
+        f"The line-item subtotal is {subtotal_cents} cents. "
+        f"This order already has {len(current_discounts)} discount(s)."
     )
+    approved, how = await confirm_write(client, ctx, prompt, confirm=confirm)
     if not approved:
         return confirmation_required(how)
 
-    raw = await client.post(path, json=body)
+    # Compare the same order the operator approved, including any existing
+    # discounts. Do not hold the lock while a person is deciding. Other Clover
+    # devices can still change the order after this final read.
+    async with client.write_lock:
+        if (
+            catalogue_discount_id is not None
+            and how == "elicited_accept"
+            and await _catalogue_discount(client, catalogue_discount_id) != match
+        ):
+            return {
+                "ok": False,
+                "reason": "catalogue_discount_changed",
+                "message": "The catalogue discount changed. Review it and request fresh approval.",
+            }
+        if await get_order(client, order_id) != order:
+            return {
+                "ok": False,
+                "reason": "order_changed",
+                "message": "The order changed. Review a new preview and request fresh approval.",
+            }
+        raw = await client.post(path, json=body)
     return {"ok": True, "discount": shape_order_discount(raw), "preview": preview}

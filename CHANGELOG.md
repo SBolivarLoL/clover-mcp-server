@@ -21,7 +21,7 @@ This source checkout contains 56 tools. See the [upgrade checklist](docs/DEPLOY.
 
 ### Reliability and performance
 
-- Mutations are never automatically replayed. Price, stock, name and duplicate checks serialize locally after approval. Catalogue discounts resolve beyond the first page and send negative fixed amounts.
+- Mutations are never automatically replayed. Price, stock, name and duplicate checks serialize locally after approval. Catalogue discounts resolve beyond the first page and send negative fixed amounts. Applying a discount requires an open order. An order change or a catalogue change during the confirmation prompt requires fresh approval.
 - Cold metadata reads share a request. Payment, void and refund streams run concurrently and cancel together on failure. Invalid pages and pagination limits cannot silently produce partial totals. Multi-day reports accept up to 3,660 days.
 - Hourly reports query the merchant's actual local day, including daylight-saving transitions. Shift reports join the merchant-wide listing with employee names. Anomaly detection uses the full refund count and a bounded sample from the same pass.
 - Date-range reports now identify UTC filter boundaries separately. Missing payment results and malformed line-item collections stop aggregation.
