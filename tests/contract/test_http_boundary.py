@@ -198,10 +198,12 @@ async def test_startup_timeout_does_not_leak_pending_probes(monkeypatch, test_co
         await instance.close()
 
 
+@pytest.mark.parametrize("stateless", [False, True])
 async def test_http_write_scope_checked_on_every_call_including_cached_clients(
     monkeypatch,
     tmp_path,
     mock_http,
+    stateless,
 ):
     configure(monkeypatch, tmp_path)
     monkeypatch.setenv("CLOVER_AUTH_WRITE_SCOPE", "catalog:edit")
@@ -214,7 +216,7 @@ async def test_http_write_scope_checked_on_every_call_including_cached_clients(
         return pair.public_key
 
     monkeypatch.setattr(hosted.auth.token_verifier, "_get_verification_key", key)
-    app = hosted.http_app(path="/mcp", stateless_http=True, json_response=True)
+    app = hosted.http_app(path="/mcp", stateless_http=stateless, json_response=True)
     target = mock_http.post("/v3/merchants/MA/categories").respond(
         200, json={"id": "C1", "name": "Tea"}
     )
@@ -225,12 +227,55 @@ async def test_http_write_scope_checked_on_every_call_including_cached_clients(
         metadata = (await client.get("/.well-known/oauth-protected-resource/mcp")).json()
         assert set(metadata["scopes_supported"]) == {"pos", "catalog:edit"}
 
-        async def call(scopes, **args):
+        def credentials(scopes):
             token = pair.create_token(
                 subject="alice", issuer=ISSUER, audience=ORIGIN + "/mcp", scopes=["pos", *scopes]
             )
+            return {**HEADERS, "Authorization": "Bearer " + token}
+
+        if not stateless:
+            # A session created by a writer must respect the next request's
+            # reduced token scopes. Negotiate through the real MCP lifecycle.
+            authorized = credentials(["catalog:edit"])
+            start = await client.post(
+                "/mcp",
+                headers=authorized,
+                json={
+                    "jsonrpc": "2.0",
+                    "method": "initialize",
+                    "id": 0,
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "offline-fixture", "version": "1.0"},
+                    },
+                },
+            )
+            assert start.status_code == 200
+            client.headers.update(
+                {
+                    "MCP-Session-Id": start.headers["MCP-Session-Id"],
+                    "MCP-Protocol-Version": start.json()["result"]["protocolVersion"],
+                }
+            )
+            init = await client.post(
+                "/mcp",
+                headers=authorized,
+                json={
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                },
+            )
+            assert init.status_code == 202
+
+        sequence = 0
+
+        async def call(scopes, **args):
+            nonlocal sequence
+            sequence += 1
             payload = {
                 **REQUEST,
+                "id": sequence,
                 "params": {
                     "name": "create_category",
                     "arguments": {
@@ -240,9 +285,7 @@ async def test_http_write_scope_checked_on_every_call_including_cached_clients(
                     },
                 },
             }
-            res = await client.post(
-                "/mcp", json=payload, headers={**HEADERS, "Authorization": "Bearer " + token}
-            )
+            res = await client.post("/mcp", json=payload, headers=credentials(scopes))
             return res.json()["result"]
 
         assert (await call([], dry_run=True))["structuredContent"]["dry_run"]
