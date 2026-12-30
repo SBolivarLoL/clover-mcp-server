@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from clover_mcp.client import MAX_CONCURRENT_REQUESTS, CloverClient
+from clover_mcp.client import CloverClient
 from clover_mcp.formatting import format_money
 from clover_mcp.tools.ai import detect_sales_anomalies
-from clover_mcp.tools.employees import list_active_shifts
+from clover_mcp.tools.employees import list_active_shifts, list_shifts
 from clover_mcp.tools.reporting import (
     get_sales_by_employee,
     get_sales_by_hour,
@@ -177,32 +177,47 @@ async def test_report_error_cancels_and_drains_other_pages(client, monkeypatch):
     assert ready.is_set() and not waiting
 
 
-async def test_shift_batches_are_bounded_and_keep_directory_order(client, monkeypatch):
-    peak = active = 0
-    ready = asyncio.Event()
-    employee_ids = [f"E{i}" for i in range(13)]
+async def test_merchant_shifts_paginate_both_lists_without_per_employee_reads(client, mock_http):
+    employees = [{"id": f"E{i}", "name": str(i), "pin": "private"} for i in range(125)]
+    shifts = [{"id": f"S{i}", "employee": {"id": f"E{i}"}} for i in reversed(range(125))]
+    shifts.extend([{"id": "archived", "employee": {"id": "past"}}, {"id": "closed", "outTime": 1}])
 
-    async def rows(path, **params):
-        nonlocal peak, active
-        if path == "/employees":
-            for employee_id in employee_ids:
-                yield {"id": employee_id}
-            return
-        employee_id = path.split("/")[2]
-        active += 1
-        peak = max(active, peak)
-        if active == MAX_CONCURRENT_REQUESTS:
-            ready.set()
-        await ready.wait()
-        yield {"id": employee_id, "outTime": 0}
-        yield {"id": "closed", "outTime": 1}
-        active -= 1
+    def page(request):
+        rows = employees if request.url.path.endswith("employees") else shifts
+        offset = int(request.url.params["offset"])
+        return httpx.Response(200, json={"elements": rows[offset : offset + 100]})
 
-    monkeypatch.setattr(client, "iterate", rows)
-    async with asyncio.timeout(2):
-        result = await list_active_shifts(client)
-    assert peak == MAX_CONCURRENT_REQUESTS and active == 0
-    assert [row["employee_id"] for row in result["shifts"]] == employee_ids
+    mock_http.get(BASE + "/employees").mock(side_effect=page)
+    mock_http.get(BASE + "/shifts").mock(side_effect=page)
+    result = await list_active_shifts(client)
+    assert len(mock_http.calls) == 4
+    assert [row["id"] for row in result["shifts"]] == [f"S{i}" for i in range(125)] + ["archived"]
+    assert result["shifts"][124]["employee_name"] == "124"
+    assert "private" not in str(result)
+
+
+@pytest.mark.parametrize("employee_id", [None, "E1"])
+async def test_shift_filter_includes_only_requested_utc_day(client, mock_http, employee_id):
+    start = date_to_ms(date(2024, 1, 1))
+    end = start + 86_400_000 - 1
+    if employee_id is None:
+        mock_http.get(BASE + "/employees").respond(200, json={"elements": []})
+    path = "/shifts" if employee_id is None else "/employees/E1/shifts"
+    route = mock_http.get(BASE + path).respond(
+        200,
+        json={
+            "elements": [
+                {"id": str(ts), "inTime": ts, "employee": {"id": "E1"}}
+                for ts in (start - 1, start, end, end + 1)
+            ]
+        },
+    )
+    result = await list_shifts(client, employee_id, "2024-01-01", "2024-01-01")
+    assert [row["inTime"] for row in result["shifts"]] == [start, end]
+    assert route.calls.last.request.url.params.get_list("filter") == [
+        f"in_time>={start}",
+        f"in_time<={end}",
+    ]
 
 
 async def test_concurrent_cold_metadata_reads_share_one_request(client: CloverClient, mock_http):

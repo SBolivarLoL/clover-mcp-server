@@ -1,15 +1,14 @@
 """Tools: list_employees, get_employee, list_shifts, list_active_shifts.
 
-All require EMPLOYEES_R. Shapers drop PIN fields (shape_employee). Shifts live
-under /employees/{id}/shifts in the Clover v3 API, so the merchant-wide listings
-iterate employees and aggregate.
+All require EMPLOYEES_R. Join merchant-wide shifts to directory names by
+employee id. A request for one employee uses the employee-specific endpoint.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from clover_mcp.client import MAX_CONCURRENT_REQUESTS, CloverClient, gather_reads, page_elements
+from clover_mcp.client import CloverClient, gather_reads, page_elements
 from clover_mcp.shaping import shape_employee, shape_role, shape_shift
 from clover_mcp.validation import validate_id, validate_page
 from clover_mcp.windowing import date_bounds, date_to_ms
@@ -57,58 +56,68 @@ async def list_roles(client: CloverClient) -> dict[str, Any]:
     return {"roles": roles, "count": len(roles)}
 
 
-async def _shifts_for_employee(
+async def _read_shifts(
     client: CloverClient,
-    employee_id: str,
-    ts_filters: list[str],
-    employee_name: str | None = None,
+    window: tuple[int, int] | None,
     *,
+    employee_id: str | None = None,
     active_only: bool = False,
 ) -> list[dict[str, Any]]:
-    validate_id(employee_id, "employee_id")
-    params: dict[str, Any] = {"filter": ts_filters} if ts_filters else {}
-    out: list[dict[str, Any]] = []
-    async for raw in client.iterate(f"/employees/{employee_id}/shifts", limit=100, **params):
+    path = "/shifts"
+    if employee_id is not None:
+        validate_id(employee_id, "employee_id")
+        path = f"/employees/{employee_id}/shifts"
+    params: dict[str, Any] = {}
+    if window:
+        # Clover's filter names are snake_case even though JSON uses inTime.
+        params["filter"] = [f"in_time>={window[0]}", f"in_time<={window[1]}"]
+
+    shifts = []
+    async for raw in client.iterate(path, limit=100, **params):
         if active_only and raw.get("outTime"):
             continue
-        shaped = shape_shift(raw)
-        if not shaped.get("employee_id"):
-            shaped["employee_id"] = employee_id
-        # The shift payload carries only employee.id; fill the name when the
-        # caller already has the employee record (avoids a per-shift lookup).
-        if employee_name and not shaped.get("employee_name"):
-            shaped["employee_name"] = employee_name
-        out.append(shaped)
-    return out
+        shift = shape_shift(raw)
+        if window:
+            started = shift.get("inTime")
+            if type(started) is not int:
+                raise ValueError("Clover returned a shift without a valid inTime.")
+            if not window[0] <= started <= window[1]:
+                continue
+        if employee_id is not None:
+            if shift.get("employee_id") not in (None, employee_id):
+                raise ValueError("Clover returned a shift for a different employee.")
+            shift["employee_id"] = employee_id
+        shifts.append(shift)
+    return shifts
 
 
 async def _all_shifts(
-    client: CloverClient, filters: list[str], *, active_only: bool = False
+    client: CloverClient, window: tuple[int, int] | None, *, active_only: bool = False
 ) -> list[dict[str, Any]]:
-    """At most one batch of employees is scheduled, in directory order."""
-    shifts: list[dict[str, Any]] = []
-    batch: list[dict[str, Any]] = []
+    """Read two paginated collections concurrently, regardless of employee count."""
 
-    async def collect() -> None:
-        groups = await gather_reads(
-            *(
-                _shifts_for_employee(
-                    client, emp["id"], filters, emp.get("name"), active_only=active_only
-                )
-                for emp in batch
-            )
-        )
-        for group in groups:
-            shifts.extend(group)
-        batch.clear()
+    async def directory() -> list[dict[str, Any]]:
+        return [shape_employee(row) async for row in client.iterate("/employees", limit=100)]
 
-    async for employee in client.iterate("/employees", limit=100):
-        batch.append(shape_employee(employee))
-        if len(batch) == MAX_CONCURRENT_REQUESTS:
-            await collect()
-    if batch:
-        await collect()
-    return shifts
+    employees, shifts = await gather_reads(
+        directory(), _read_shifts(client, window, active_only=active_only)
+    )
+    # Preserve directory order and the source order within each employee.
+    # Retain shifts for archived employees absent from the current directory.
+    grouped: dict[str | None, list[dict[str, Any]]] = {}
+    for shift in shifts:
+        grouped.setdefault(shift.get("employee_id"), []).append(shift)
+    ordered = []
+    for employee in employees:
+        if not employee.get("id"):
+            continue
+        for shift in grouped.pop(employee["id"], []):
+            if employee.get("name") and not shift.get("employee_name"):
+                shift["employee_name"] = employee["name"]
+            ordered.append(shift)
+    for remaining in grouped.values():
+        ordered.extend(remaining)
+    return ordered
 
 
 async def list_shifts(
@@ -119,21 +128,20 @@ async def list_shifts(
 ) -> dict[str, Any]:
     """List shifts, optionally filtered by employee and/or a date window.
 
-    Without `employee_id`, iterates all employees and aggregates their shifts
-    (one extra request per employee — fine for a single small-business merchant).
+    Merchant-wide results include employee names from the directory.
     Date filtering uses the shift start time in UTC.
 
     Requires EMPLOYEES_R.
     """
-    ts_filters: list[str] = []
+    window = None
     if date_from is not None or date_to is not None:
         start, end = date_bounds(date_from, date_to)
-        ts_filters = [f"inTime>={date_to_ms(start)}", f"inTime<={date_to_ms(end, end_of_day=True)}"]
+        window = (date_to_ms(start), date_to_ms(end, end_of_day=True))
 
     if employee_id is not None:
-        shifts = await _shifts_for_employee(client, employee_id, ts_filters)
+        shifts = await _read_shifts(client, window, employee_id=employee_id)
     else:
-        shifts = await _all_shifts(client, ts_filters)
+        shifts = await _all_shifts(client, window)
 
     return {"shifts": shifts, "count": len(shifts)}
 
@@ -141,9 +149,9 @@ async def list_shifts(
 async def list_active_shifts(client: CloverClient) -> dict[str, Any]:
     """Return shifts that are currently open (clocked in, not yet clocked out).
 
-    A shift is active when it has no `outTime`. Iterates all employees.
+    A shift is active when it has no `outTime`.
 
     Requires EMPLOYEES_R.
     """
-    active = await _all_shifts(client, [], active_only=True)
+    active = await _all_shifts(client, None, active_only=True)
     return {"shifts": active, "count": len(active)}

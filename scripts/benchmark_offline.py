@@ -27,6 +27,17 @@ DAY = "2024-01-15"
 _START = int(datetime.fromisoformat(DAY).replace(tzinfo=UTC).timestamp() * 1000)
 # One fixed ledger from the prior UTC midnight through the following day.
 _SALES = tuple(range(_START - 86_400_000, _START + 172_800_000, 180_000))
+_EMPLOYEES = [{"id": f"E{i}", "name": f"Employee {i}"} for i in range(25)]
+_SHIFTS = [
+    {
+        "id": f"{employee['id']}-{out}",
+        "employee": {"id": employee["id"]},
+        "inTime": 1,
+        "outTime": out,
+    }
+    for employee in _EMPLOYEES
+    for out in (0, 2)
+]
 ROUNDS = 5
 DELAY = 0.010
 
@@ -58,9 +69,11 @@ async def measure(case: str) -> dict[str, Any]:
             )
         rows = []
         if path == "/employees":
-            rows = [{"id": f"E{index}"} for index in range(25)]
+            rows = _EMPLOYEES
+        elif path == "/shifts":
+            rows = _SHIFTS
         elif path.endswith("/shifts"):
-            rows = [{"id": path.split("/")[2], "inTime": 1}, {"id": "closed", "outTime": 2}]
+            rows = [row for row in _SHIFTS if row["employee"]["id"] == path.split("/")[2]]
         elif path == "/payments" and "result=SUCCESS" in filters:
             start, end = (int(f.split("=")[1]) for f in filters[:2])
             rows = [
@@ -86,7 +99,9 @@ async def measure(case: str) -> dict[str, Any]:
             assert results == ["USD"] * 20
         elif case == "shifts":
             result = await list_active_shifts(client)
-            assert [row["id"] for row in result["shifts"]] == [f"E{n}" for n in range(25)]
+            assert [
+                (row["id"], row["employee_id"], row["employee_name"]) for row in result["shifts"]
+            ] == [(f"E{i}-0", f"E{i}", f"Employee {i}") for i in range(25)]
         elif case == "hourly":
             result = await get_sales_by_hour(client, DAY)
             assert [row["gross_sales"]["amount"] for row in result["by_hour"]] == [2000] * 24
