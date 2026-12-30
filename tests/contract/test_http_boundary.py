@@ -99,6 +99,16 @@ async def test_http_factory_enforces_auth_and_routes_each_signed_request(
         for rejected in (HEADERS, headers("alice", "another-service")):
             response = await client.post("/mcp", json=REQUEST, headers=rejected)
             assert response.status_code == 401
+        diagnostic = await client.post(
+            "/mcp",
+            json={**REQUEST, "params": {"name": "whoami", "arguments": {}}},
+            headers=headers("alice"),
+        )
+        status = diagnostic.json()["result"]["structuredContent"]
+        assert status["tenant_provisioned"] and status["resolved_tenant_key"] == "alice"
+        assert status["authenticated"] and not status["write_scope_granted"]
+        assert status["require_elicitation"] and "key-a" not in diagnostic.text
+        assert "Bearer " not in diagnostic.text
         denied = await client.post("/mcp", json=REQUEST, headers=headers("unmapped"))
         assert denied.json()["result"]["isError"]
         assert not mock_http.calls
@@ -332,3 +342,118 @@ async def test_mapping_revocation_applies_to_cached_reads_and_pending_confirmati
     finally:
         await runtime.close()
     assert original._http.is_closed and neighbor._http.is_closed and reassigned._http.is_closed
+
+
+async def test_gateway_requires_one_unambiguous_identity(monkeypatch, tmp_path, mock_http):
+    from functools import partial
+
+    from fastmcp import FastMCP
+
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("CLOVER_MANAGED_AUTH", "true")
+    monkeypatch.setenv("CLOVER_TENANT_HEADER", "X-Forwarded-User")
+    monkeypatch.setenv("CLOVER_TRUST_IDENTITY_HEADER", "true")
+    # Exercise the header list as received over HTTP, preserving duplicate fields.
+    gateway = FastMCP("Test gateway", lifespan=partial(server._lifespan, config=load_config()))
+    for name in ("get_merchant_info", "whoami"):
+        gateway.add_tool(await server.mcp.get_tool(name))
+    app = gateway.http_app(path="/mcp", stateless_http=True, json_response=True)
+    mock_http.get("/v3/merchants/MA").respond(200, json={"id": "MA"})
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as client,
+    ):
+        for values in ([], ["alice,bob"], ["bob", "alice"], ["alice", "alice"], [" alice"]):
+            headers = [*HEADERS.items(), *(("X-Forwarded-User", value) for value in values)]
+            res = await client.post("/mcp", json=REQUEST, headers=headers)
+            assert res.json()["result"]["isError"]
+        assert not mock_http.calls
+        headers = {
+            **HEADERS,
+            "X-Forwarded-User": "alice",
+            "Horizon-WorkOS-User": '{"token":"private"}',
+            "Cookie": "private-cookie",
+            "Authorization": "Bearer private-auth",
+        }
+        diagnostic = await client.post(
+            "/mcp", json={**REQUEST, "params": {"name": "whoami", "arguments": {}}}, headers=headers
+        )
+        data = diagnostic.json()["result"]["structuredContent"]
+        assert data["tenant_provisioned"] and data["resolved_tenant_key"] == "alice"
+        assert "private" not in diagnostic.text and "tenant_count" not in data
+        res = await client.post("/mcp", json=REQUEST, headers=headers)
+        assert res.json()["result"]["structuredContent"]["id"] == "MA"
+        assert len(mock_http.calls) == 1
+
+
+async def test_cached_client_belongs_only_to_its_live_identity(monkeypatch, tmp_path, mock_http):
+    from clover_mcp import remote
+
+    configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("CLOVER_TENANT_HEADER", "x-user")
+    monkeypatch.setenv("CLOVER_TRUST_IDENTITY_HEADER", "true")
+    caller = {"x-user": "alice"}
+    monkeypatch.setattr(remote, "_request_headers", lambda: caller)
+    runtime = Runtime(load_config())
+    mock_http.get("/v3/merchants/MA").respond(200, json={"id": "MA"})
+    try:
+        original = runtime.client()
+        assert (await original.get_merchant_info())["id"] == "MA"
+        for other in ("bob", ""):
+            caller["x-user"] = other
+            with pytest.raises(PermissionError):
+                await original.get_merchant_info()
+            with pytest.raises(PermissionError):
+                await original.get("/orders")
+            with pytest.raises(PermissionError):
+                await original.post("/categories", json={"name": "Tea"})
+        assert len(mock_http.calls) == 1 and not original._write_times
+    finally:
+        await runtime.close()
+
+
+async def test_refresh_only_tenant_revoked_during_prompt_never_bootstraps(
+    monkeypatch, tmp_path, mock_http
+):
+    from fastmcp.server.elicitation import AcceptedElicitation
+
+    from clover_mcp import remote
+    from clover_mcp.tools.inventory import create_category
+
+    configure(monkeypatch, tmp_path)
+    monkeypatch.delenv("CLOVER_TENANTS_JSON")
+    monkeypatch.setenv("CLOVER_TENANT_HEADER", "x-user")
+    monkeypatch.setenv("CLOVER_TRUST_IDENTITY_HEADER", "true")
+    monkeypatch.setattr(remote, "_request_headers", lambda: {"x-user": "alice"})
+    config = load_config()
+    config.merchant_store.write_text(
+        json.dumps(
+            {
+                "alice": {
+                    "merchant_id": "MA",
+                    "auth_mode": "oauth_refresh",
+                    "refresh_token": "seed",
+                    "oauth_client_id": "app",
+                }
+            }
+        )
+    )
+    runtime = Runtime(config)
+
+    class Revoke:
+        async def elicit(self, *a, **kw):
+            config.merchant_store.unlink()
+            return AcceptedElicitation(data=None)
+
+    try:
+        client = runtime.client()
+        with pytest.raises(PermissionError):
+            await create_category(client, Revoke(), "Tea")
+        with pytest.raises(PermissionError):
+            await client.get("/orders")
+        assert not mock_http.calls and not client._write_times
+        assert not client._config.token_store.exists()
+    finally:
+        await runtime.close()

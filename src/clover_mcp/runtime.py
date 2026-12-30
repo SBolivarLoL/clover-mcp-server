@@ -58,6 +58,8 @@ class Runtime:
         if pool_key not in self._clients:
 
             def check_grant() -> None:
+                if request_tenant_key(self.config) != tenant:
+                    raise PermissionError("Request identity does not match merchant client.")
                 if tenant_config(self.config, self.tenants, tenant) != scoped:
                     raise PermissionError("Merchant mapping changed. Request fresh approval.")
 
@@ -106,6 +108,11 @@ async def check_permissions(runtime: Runtime) -> None:
                 "opt in. `whoami` still works so you can run that test.",
                 file=sys.stderr,
             )
+        return
+
+    # Startup has no request identity. Never contact Clover with an HTTP
+    # merchant's credentials until a verified client actually requests data.
+    if config.transport == "http":
         return
 
     client = runtime.client()

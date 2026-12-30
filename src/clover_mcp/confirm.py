@@ -38,6 +38,9 @@ async def confirm_write(
     except Exception:  # noqa: BLE001 — capability absent / transport error → fail closed
         return False, "elicitation_unsupported"
     if isinstance(result, AcceptedElicitation):
+        # A long prompt can outlive a token or a merchant assignment. This
+        # guards both post-approval duplicate checks and the mutation itself.
+        client.check_grant(write=True)
         return True, "elicited_accept"
     return False, "elicited_declined"
 

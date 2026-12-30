@@ -137,3 +137,53 @@ async def test_write_arguments_do_not_coerce_strings_or_numbers(wire_server, moc
             )
             assert result.is_error
     assert not mock_http.calls
+
+
+@pytest.mark.parametrize("change", ["expiry", "scope"])
+async def test_approval_cannot_outlive_the_callers_grant(
+    wire_server, mock_http, monkeypatch, change
+):
+    """All 13 tools must stop before even a post-approval duplicate lookup."""
+    import time
+    from types import SimpleNamespace
+
+    from clover_mcp import remote
+
+    token = SimpleNamespace()
+    monkeypatch.setattr(remote, "_request_token", lambda: token)
+    prompts = []
+
+    async def approve(message, *_):
+        prompts.append(message)
+        if change == "expiry":
+            token.expires_at = 0
+        else:
+            token.scopes = ["read"]
+        return ElicitResult(action="accept")
+
+    # Some tools need a GET to construct an approval. No request is allowed
+    # after the prompt, including the reads that can reveal prices or contacts.
+    def lookup(request):
+        assert remote.request_authorized(config, write=True)
+        return httpx.Response(
+            200,
+            json={
+                "id": request.url.path.rsplit("/", 1)[-1],
+                "name": "Tea",
+                "price": 100,
+                "quantity": 10,
+                "elements": [],
+                "state": "open",
+            },
+        )
+
+    mock_http.route(method="GET").mock(side_effect=lookup)
+    async with wire_server(approve, transport="http", require_elicitation=True) as mcp:
+        config = server._BOOT_CONFIG
+        for name, args in WRITES.items():
+            token.expires_at = int(time.time()) + 60
+            token.scopes = ["read", "clover:write"]
+            result = await mcp.call_tool(name, args, raise_on_error=False)
+            assert result.is_error and "clover:write" in result.content[0].text, name
+    assert len(prompts) == len(WRITES)
+    assert all(call.request.method == "GET" for call in mock_http.calls)

@@ -246,7 +246,13 @@ def tenant_config(base: Config, tenants: dict[str, Any], key: str) -> Config:
         raise PermissionError("Tenant sandbox must be a JSON boolean.")
     access_token = _tenant_secret(entry, "access_token", "access_token_env")
     refresh_token = _tenant_secret(entry, "refresh_token", "refresh_token_env")
-    oauth_client_id = str(entry.get("oauth_client_id", base.oauth_client_id) or "")
+    region = entry.get("region", base.region)
+    oauth_client_id = entry.get("oauth_client_id", base.oauth_client_id)
+    oauth_client_secret = entry.get("oauth_client_secret", base.oauth_client_secret)
+    if not isinstance(region, str) or not region.strip():
+        raise PermissionError("Invalid tenant region.")
+    if not isinstance(oauth_client_id, str) or not isinstance(oauth_client_secret, str):
+        raise PermissionError("Invalid tenant OAuth client credentials.")
     if auth_mode == "token" and not access_token:
         raise PermissionError("Tenant requires access_token in token auth mode.")
     missing_oauth = [
@@ -267,7 +273,7 @@ def tenant_config(base: Config, tenants: dict[str, Any], key: str) -> Config:
         {
             "tenant": key,
             "merchant_id": str(entry["merchant_id"]),
-            "region": str(entry.get("region", base.region)).lower(),
+            "region": region.lower(),
             "sandbox": sandbox,
         },
         ensure_ascii=False,
@@ -284,10 +290,8 @@ def tenant_config(base: Config, tenants: dict[str, Any], key: str) -> Config:
             auth_mode=auth_mode,
             refresh_token=refresh_token,
             oauth_client_id=oauth_client_id,
-            oauth_client_secret=str(
-                entry.get("oauth_client_secret", base.oauth_client_secret) or ""
-            ),
-            region=str(entry.get("region", base.region)),
+            oauth_client_secret=oauth_client_secret,
+            region=region,
             sandbox=sandbox,
             token_store=token_store,
             multi_merchant=False,  # the per-tenant config is single-merchant
@@ -322,7 +326,6 @@ _IDENTITY_HEADERS = frozenset(
         "horizon-user-email",
         "horizon-user-id",
         "horizon-actor-email",
-        "horizon-workos-user",
         "fastmcp-cloud-user",
         "fastmcp-cloud-actor",
     }
@@ -335,25 +338,36 @@ def _request_token() -> Any:
     return get_access_token()
 
 
-def request_can_write(config: Config) -> bool:
-    """Evaluate per call. A cached merchant client can serve readers and writers."""
+def request_authorized(config: Config, *, write: bool = False) -> bool:
+    """Recheck the current request, never a token cached on a merchant client."""
     if config.transport != "http":
         return True
     token = _request_token()
     scopes = getattr(token, "scopes", None)
     expires_at = getattr(token, "expires_at", None)
     return (
-        isinstance(scopes, list)
-        and config.auth_write_scope in scopes
-        and type(expires_at) is int
+        type(expires_at) is int
         and expires_at > time.time()
+        and isinstance(scopes, list)
+        and all(scope in scopes for scope in config.auth_scopes)
+        and (not write or config.auth_write_scope in scopes)
     )
 
 
 def _request_headers() -> dict[str, str]:
-    from fastmcp.server.dependencies import get_http_headers
+    """Preserve ambiguity. A plain dict conversion silently picks a repeated value."""
+    from fastmcp.server.dependencies import get_http_request
 
-    return get_http_headers(include_all=True)
+    try:
+        request = get_http_request()
+    except RuntimeError:  # No HTTP request under stdio
+        return {}
+    headers: dict[str, str] = {}
+    for name, value in request.headers.items():
+        name = name.lower()
+        # Empty values can never select a tenant. Never choose first or last.
+        headers[name] = "" if name in headers else value
+    return headers
 
 
 def request_tenant_key(config: Config) -> str:
@@ -378,7 +392,7 @@ def request_tenant_key(config: Config) -> str:
                 "spoofed unless the gateway strips client copies (see docs/SECURITY.md)."
             )
         headers = _request_headers()
-        value = headers.get(config.tenant_header) or headers.get(config.tenant_header.lower())
+        value = headers.get(config.tenant_header.lower())
         if not value or value.strip() != value or "," in value:
             raise PermissionError(
                 f"Request has no {config.tenant_header!r} header to identify the tenant."
@@ -407,7 +421,15 @@ def auth_context(config: Config, tenants: dict[str, Any]) -> dict[str, Any]:
     headers = _request_headers()
     # Header NAMES are safe to surface; show VALUES only for known identity headers
     # (never authorization/cookie). This reveals what a gateway forwards.
-    identity_headers = {k: v for k, v in headers.items() if k.lower() in _IDENTITY_HEADERS}
+    identity_headers = {
+        k: v
+        for k, v in headers.items()
+        if k.lower() in _IDENTITY_HEADERS
+        and v
+        and len(v) <= 320
+        and v.isprintable()
+        and not any(ch in v for ch in ",{}[]")
+    }
     token = _request_token()
 
     # Preview the exact resolution a tool would do (header source or token claim).
@@ -418,7 +440,6 @@ def auth_context(config: Config, tenants: dict[str, Any]) -> dict[str, Any]:
 
     out: dict[str, Any] = {
         "authenticated": token is not None,
-        "tenant_count": len(tenants),
         "http_header_names": sorted(headers),
         "identity_headers": identity_headers,
         "tenant_key_source": config.tenant_header or config.tenant_claim or "sub",
@@ -439,12 +460,13 @@ def auth_context(config: Config, tenants: dict[str, Any]) -> dict[str, Any]:
 
     if config.transport == "http":
         out["write_scope"] = config.auth_write_scope
-        out["write_scope_granted"] = request_can_write(config)
+        out["write_scope_granted"] = request_authorized(config, write=True)
     out["read_only"] = config.read_only
     out["require_elicitation"] = config.require_elicitation
     if token is not None:
         claims = getattr(token, "claims", None) or {}
-        out["subject"] = claims.get("sub", getattr(token, "subject", None))
+        subject = claims.get("sub", getattr(token, "subject", None))
+        out["subject"] = subject if isinstance(subject, str) else None
         out["claim_keys"] = sorted(claims.keys())
         out["scopes"] = list(getattr(token, "scopes", None) or [])
 

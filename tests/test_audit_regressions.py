@@ -115,7 +115,8 @@ async def test_parallel_401_refreshes_only_failed_credential(test_config, monkey
     stored_token = "old"
     rotations = 0
 
-    async def refresh(config, failed_token):
+    async def refresh(config, failed_token, *, check_grant):
+        check_grant()
         nonlocal stored_token, rotations
         failed_tokens.append(failed_token)
         # Model auth.refresh_access_token's stored-token deduplication contract.

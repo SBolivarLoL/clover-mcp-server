@@ -179,6 +179,12 @@ def load_config() -> Config:
     write_limit_count = integer("CLOVER_WRITE_LIMIT_COUNT", 10, minimum=0)
     write_limit_window_s = integer("CLOVER_WRITE_LIMIT_WINDOW_S", 300, minimum=1)
 
+    if not multi_merchant and (
+        tenant_header or optional("CLOVER_TENANT_CLAIM") or trust_identity_header
+    ):
+        errors.append("  • Tenant routing requires CLOVER_MULTI_MERCHANT=true")
+    if trust_identity_header and not tenant_header:
+        errors.append("  • CLOVER_TRUST_IDENTITY_HEADER requires CLOVER_TENANT_HEADER")
     if tenant_header.lower() in {"authorization", "proxy-authorization", "cookie", "x-api-key"}:
         errors.append("  • CLOVER_TENANT_HEADER must not be a credential header")
     if tenant_header and optional("CLOVER_TENANT_CLAIM"):

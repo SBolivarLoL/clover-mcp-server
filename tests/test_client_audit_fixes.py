@@ -46,7 +46,8 @@ def test_url_allows_configured_full_merchant_url(test_config):
 async def test_delayed_401_refresh_uses_each_request_token(test_config, monkeypatch):
     seen = []
 
-    async def refresh(config, failed_token):
+    async def refresh(config, failed_token, *, check_grant):
+        check_grant()
         seen.append(failed_token)
         return "new"
 
@@ -120,3 +121,59 @@ async def test_post_empty_success_is_empty_but_malformed_body_fails(test_config,
                 await client.post("/items", json={"name": "item"})
         else:
             assert await client.post("/items", json={"name": "item"}) == {}
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+@pytest.mark.parametrize("status", [429, 503])
+async def test_write_status_never_invites_or_performs_automatic_replay(
+    method, status, client, mock_http
+):
+    from clover_mcp.errors import CloverAPIError
+
+    target = mock_http.route(method=method).respond(status, headers={"Retry-After": "1"})
+    with pytest.raises(CloverAPIError, match="Check the record") as error:
+        await client._send(method, "/items/I")
+    assert error.value.status_code == status
+    assert "Retry after" not in str(error.value)
+    assert target.call_count == 1
+
+
+@pytest.mark.parametrize("delay", ["-1", "6", "0.1", "9" * 129])
+async def test_malformed_or_long_retry_delay_stops_the_read(delay, client, mock_http):
+    from clover_mcp.errors import CloverAPIError
+
+    target = mock_http.route(method="GET").respond(429, headers={"Retry-After": delay})
+    with pytest.raises(CloverAPIError):
+        await client.get("/orders")
+    assert target.call_count == 1
+
+
+async def test_read_with_mixed_errors_replays_only_once(client, mock_http):
+    from clover_mcp.errors import CloverAPIError
+
+    target = mock_http.route(method="GET").mock(
+        side_effect=[httpx.Response(429, headers={"Retry-After": "0"}), httpx.Response(503)]
+    )
+    with pytest.raises(CloverAPIError) as error:
+        await client.get("/orders")
+    assert target.call_count == 2 and error.value.status_code == 503
+
+
+async def test_read_rechecks_access_before_returning_or_caching_a_result(test_config, mock_http):
+    allowed = True
+
+    def check():
+        if not allowed:
+            raise PermissionError("Revoked")
+
+    def reply(request):
+        nonlocal allowed
+        allowed = False
+        return httpx.Response(200, json={"id": "M1"})
+
+    mock_http.route(method="GET").mock(side_effect=reply)
+    async with CloverClient(test_config, check_grant=check) as client:
+        with pytest.raises(PermissionError, match="Revoked"):
+            await client.get_merchant_info()
+        assert client._merchant_cache is None
+    assert len(mock_http.calls) == 1

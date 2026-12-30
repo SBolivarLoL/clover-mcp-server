@@ -79,7 +79,7 @@ def retry_after_seconds(response: httpx.Response) -> int | None:
 
 
 def raise_for_status(
-    response: httpx.Response, *, context: str = "", auth_mode: str = "token"
+    response: httpx.Response, *, context: str = "", auth_mode: str = "token", write: bool = False
 ) -> None:
     """Parse a Clover error response and raise CloverAPIError with a clear message.
 
@@ -116,11 +116,13 @@ def raise_for_status(
             msg += f" — {remedy}"
     elif code == 429:
         retry_after = retry_after_seconds(response)
-        wait = f" Retry after {retry_after}s." if retry_after else ""
+        wait = f" Retry after {retry_after}s." if retry_after and not write else ""
         msg = f"Rate limited by Clover{ctx}.{wait}"
     elif 400 <= code < 500:
         msg = f"Bad request (HTTP {code}){ctx}{detail}"
     else:
         msg = f"Clover service error (HTTP {code}){ctx}{detail}"
 
+    if write and (code == 429 or code >= 500):
+        msg += " The write was not replayed. Check the record before requesting fresh approval."
     raise CloverAPIError(code, msg, retry_after=retry_after)

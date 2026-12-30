@@ -19,6 +19,7 @@ async def test_stdio_discovery_and_unmapped_identity(tmp_path: Path) -> None:
         env={
             "PYTHON_DOTENV_DISABLED": "1",
             "CLOVER_MULTI_MERCHANT": "true",
+            "CLOVER_READ_ONLY": "true",
             "CLOVER_MERCHANT_STORE": str(tmp_path / "merchants.json"),
             "CLOVER_TENANTS_JSON": "{}",
         },
@@ -27,6 +28,9 @@ async def test_stdio_discovery_and_unmapped_identity(tmp_path: Path) -> None:
         tools = await client.list_tools()
         identity = await client.call_tool("whoami", {})
         assert identity.structured_content["tenant_provisioned"] is False
+        assert identity.structured_content["read_only"] is True
+        assert identity.structured_content["require_elicitation"] is True
+        assert len(await client.list_prompts()) == 6
         resource = await client.read_resource("clover://capabilities")
         caps = json.loads(resource[0].text)
         assert set(caps["read_tools"] + caps["write_tools"]) == {t.name for t in tools}

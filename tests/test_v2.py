@@ -450,3 +450,34 @@ def test_tenant_config_missing_env_reference_fails_closed(
     tenants = {"a@b.c": {"merchant_id": "M1", "access_token_env": "CLOVER_TOKEN_MISSING"}}
     with pytest.raises(PermissionError, match="unset/empty"):
         tenant_config(_base_config(), tenants, "a@b.c")
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("CLOVER_TENANT_HEADER", "x-user"),
+        ("CLOVER_TENANT_CLAIM", "sub"),
+        ("CLOVER_TRUST_IDENTITY_HEADER", "true"),
+    ],
+)
+def test_single_merchant_cannot_silently_ignore_tenant_routing(clean_env, name, value):
+    clean_env.setenv("CLOVER_MERCHANT_ID", "M1")
+    clean_env.setenv("CLOVER_ACCESS_TOKEN", "synthetic")
+    clean_env.setenv(name, value)
+    with pytest.raises(RuntimeError, match="CLOVER_MULTI_MERCHANT=true"):
+        load_config()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("region", False),
+        ("oauth_client_id", ["app"]),
+        ("oauth_client_secret", {"secret": "private"}),
+    ],
+)
+def test_invalid_tenant_credentials_are_not_coerced_to_strings(name, value):
+    data = {"merchant_id": "M1", "access_token": "test", name: value}
+    with pytest.raises(PermissionError, match="Invalid tenant") as exc:
+        tenant_config(_base_config(), {"alice": data}, "alice")
+    assert "private" not in str(exc.value)

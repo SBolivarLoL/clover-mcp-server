@@ -12,7 +12,7 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
@@ -138,7 +138,9 @@ class TokenStore:
             raise
 
 
-async def refresh_access_token(config: Config, failed_token: str) -> str:
+async def refresh_access_token(
+    config: Config, failed_token: str, *, check_grant: Callable[[], None] | None = None
+) -> str:
     """Exchange the current refresh token for a new access token (Clover OAuth v2).
 
     Task-safe: only one refresh per store runs at a time via an asyncio.Lock. Persists the
@@ -177,7 +179,9 @@ async def refresh_access_token(config: Config, failed_token: str) -> str:
 
             # Once the grant exchange begins, finish persisting a valid rotation
             # even if the originating read is cancelled or times out.
-            exchange = asyncio.create_task(_exchange_and_save(config, store, refresh_token))
+            exchange = asyncio.create_task(
+                _exchange_and_save(config, store, refresh_token, check_grant)
+            )
             try:
                 return await asyncio.shield(exchange)
             except asyncio.CancelledError:
@@ -186,14 +190,23 @@ async def refresh_access_token(config: Config, failed_token: str) -> str:
                 raise
 
 
-async def _exchange_and_save(config: Config, store: TokenStore, refresh_token: str) -> str:
+async def _exchange_and_save(
+    config: Config, store: TokenStore, refresh_token: str, check_grant: Callable[[], None] | None
+) -> str:
     payload = {"client_id": config.oauth_client_id, "refresh_token": refresh_token}
     if config.oauth_client_secret:
         payload["client_secret"] = config.oauth_client_secret
     async with httpx.AsyncClient(timeout=15) as http:
-        resp = await http.post(
-            _refresh_url(config), json=payload, headers={"Accept": "application/json"}
-        )
+        if check_grant is not None:
+            check_grant()
+        try:
+            resp = await http.post(
+                _refresh_url(config), json=payload, headers={"Accept": "application/json"}
+            )
+        except httpx.RequestError:
+            raise RuntimeError(
+                "Clover token refresh failed. Check the grant before retrying."
+            ) from None
         raise_for_status(resp, context="OAuth token refresh", auth_mode="oauth_refresh")
         try:
             pair = token_pair(resp.json())

@@ -17,6 +17,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import suppress
+from functools import partial
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
@@ -33,7 +34,7 @@ from clover_mcp.errors import (
     retry_after_seconds,
 )
 from clover_mcp.observability import audit, note, traced
-from clover_mcp.remote import request_can_write
+from clover_mcp.remote import request_authorized
 from clover_mcp.validation import validate_id
 
 _USER_AGENT = f"clover-mcp/{__version__} (+https://github.com/SBolivarLoL/clover-mcp-server)"
@@ -189,6 +190,25 @@ class CloverClient:
     def require_elicitation(self) -> bool:
         return self._config.require_elicitation
 
+    def check_grant(self, *, write: bool = False) -> None:
+        """Check the live identity and mapping after any wait for another party."""
+        if not request_authorized(self._config, write=write):
+            if write:
+                raise PermissionError(
+                    f"Write requires a current token with the {self._config.auth_write_scope} scope."
+                )
+            raise PermissionError("A current access token with the required scopes is needed.")
+        if self._check_grant is not None:
+            self._check_grant()
+
+    async def _refresh(self, failed_token: str, *, write: bool) -> None:
+        # Check now and again just before exchange, after any wait on store locks.
+        guard = partial(self.check_grant, write=write)
+        guard()
+        self._access_token = await refresh_access_token(
+            self._config, failed_token, check_grant=guard
+        )
+
     def check_write_allowed(self, method: str, path: str, *, dry_run: bool = False) -> None:
         """Refuse before pre-checks and prompts, and again at the HTTP boundary."""
         if dry_run:
@@ -200,11 +220,11 @@ class CloverClient:
                 "No data was modified."
             )
 
-        if not request_can_write(self._config):
-            self._audit_write("write_refused", method, path, reason="missing_write_scope")
-            raise PermissionError(
-                f"Write requires the {self._config.auth_write_scope} scope. No data was modified."
-            )
+        try:
+            self.check_grant(write=True)
+        except PermissionError:
+            self._audit_write("write_refused", method, path, reason="unauthorized")
+            raise
 
     def _check_write_velocity(self, method: str, path: str) -> None:
         """Sliding-window cap on write-tool calls per tenant. Refuses (before any
@@ -239,14 +259,13 @@ class CloverClient:
         is_write = method != "GET"
         if is_write:
             self.check_write_allowed(method, path)
-            self._check_write_velocity(method, path)
 
         # oauth_refresh may start with no access token (e.g. a tenant configured
         # with only a refresh token, or an ephemeral host with an empty store).
         # Bootstrap one first — an empty `Bearer ` header is rejected before it's
         # even sent, so the 401→refresh path below would never get a chance.
         if not self._access_token and self._config.auth_mode == "oauth_refresh":
-            self._access_token = await refresh_access_token(self._config, "")
+            await self._refresh("", write=is_write)
 
         # Trace the whole request (incl. retries) — a real OTel span if the operator
         # configured an exporter, otherwise a no-op with an optional latency line.
@@ -256,10 +275,11 @@ class CloverClient:
             async with self._sem, traced("clover.http", method=method, path=path):
                 # A prompt, a refresh or another operation may have taken time.
                 # Check a still-current grant at the last synchronous boundary.
-                if self._check_grant is not None:
-                    self._check_grant()
                 if is_write:
                     self.check_write_allowed(method, path)
+                    self._check_write_velocity(method, path)
+                else:
+                    self.check_grant()
                 request_token = self._access_token
                 dispatched = True
                 resp = await self._http.request(
@@ -271,7 +291,7 @@ class CloverClient:
                 if not is_write:
                     wait: int | None = None
                     if resp.status_code == 401 and self._config.auth_mode == "oauth_refresh":
-                        self._access_token = await refresh_access_token(self._config, request_token)
+                        await self._refresh(request_token, write=is_write)
                         wait = 0
                     elif resp.status_code == 429:
                         wait = retry_after_seconds(resp)
@@ -280,8 +300,7 @@ class CloverClient:
                     if wait is not None and wait <= 5:
                         if wait:
                             await asyncio.sleep(wait)
-                        if self._check_grant is not None:
-                            self._check_grant()
+                        self.check_grant()
                         resp = await self._http.request(
                             method, url, headers=self._auth_headers(), **kwargs
                         )
@@ -302,14 +321,18 @@ class CloverClient:
         if is_write:
             self._audit_write("write", method, path, status=resp.status_code)
             if resp.status_code == 401 and self._config.auth_mode == "oauth_refresh":
-                self._access_token = await refresh_access_token(self._config, request_token)
+                await self._refresh(request_token, write=is_write)
                 raise CloverAPIError(
                     401,
                     "Clover rejected the write. Token refreshed. "
                     "The write was not replayed. Check the record before retrying.",
                 )
 
-        raise_for_status(resp, context=context, auth_mode=self._config.auth_mode)
+        raise_for_status(resp, context=context, auth_mode=self._config.auth_mode, write=is_write)
+        if not is_write:
+            # Discard read results if authority ended while Clover was replying.
+            # A completed mutation must still report its actual outcome.
+            self.check_grant()
         return resp
 
     async def get(self, path: str, **params: Any) -> dict[str, Any]:
@@ -367,6 +390,8 @@ class CloverClient:
         async with self._merchant_lock:
             if self._merchant_cache is None:
                 self._merchant_cache = await self.get(f"/v3/merchants/{self._config.merchant_id}")
+            else:
+                self.check_grant()
             return self._merchant_cache
 
     async def merchant_currency(self) -> str:

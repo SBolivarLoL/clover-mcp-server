@@ -351,3 +351,71 @@ def test_unreadable_store_never_silently_falls_back_to_seed(tmp_path):
         with pytest.raises(RuntimeError, match="token store") as exc:
             TokenStore(path).load()
         assert "test-secret" not in str(exc.value)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_revoked_after_first_request_blocks_401_exchange(tmp_path, mock_http, method):
+    allowed = True
+
+    def guard():
+        if not allowed:
+            raise PermissionError("Grant revoked")
+
+    def reject(_):
+        nonlocal allowed
+        allowed = False
+        return httpx.Response(401)
+
+    cfg = _oauth_config(tmp_path / "tokens.json")
+    mock_http.route(method=method, path=f"{_MERCHANT_PATH}/items").mock(side_effect=reject)
+    async with CloverClient(cfg, check_grant=guard) as client:
+        with pytest.raises(PermissionError, match="Grant revoked"):
+            await client._send(method, "/items")
+    assert len(mock_http.calls) == 1
+    assert not cfg.token_store.exists()
+
+
+async def test_waiting_for_rotation_does_not_preserve_revoked_grant(
+    tmp_path, monkeypatch, mock_http
+):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from clover_mcp import auth
+
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+    allowed = True
+
+    def guard():
+        if not allowed:
+            raise PermissionError("Grant revoked")
+
+    @asynccontextmanager
+    async def paused_lock(_):
+        ready.set()
+        await resume.wait()
+        yield
+
+    cfg = _oauth_config(tmp_path / "tokens.json", access_token="")
+    monkeypatch.setattr(auth, "_refresh_file_lock", paused_lock)
+    async with CloverClient(cfg, check_grant=guard) as client:
+        task = asyncio.create_task(client.post("/orders", json={"state": "open"}))
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        allowed = False
+        resume.set()
+        with pytest.raises(PermissionError, match="Grant revoked"):
+            await asyncio.wait_for(task, timeout=2)
+        assert not client._write_times
+    assert not mock_http.calls and not cfg.token_store.exists()
+
+
+async def test_failed_token_bootstrap_is_private_and_costs_no_write_slot(tmp_path, mock_http):
+    cfg = _oauth_config(tmp_path / "tokens.json", access_token="")
+    mock_http.post(_REFRESH_PATH).mock(side_effect=httpx.ConnectError("private-network-detail"))
+    async with CloverClient(cfg) as client:
+        with pytest.raises(RuntimeError, match="token refresh failed") as exc:
+            await client.post("/orders", json={"state": "open"})
+        assert "private" not in str(exc.value)
+        assert not client._write_times
+    assert len(mock_http.calls) == 1 and not cfg.token_store.exists()
