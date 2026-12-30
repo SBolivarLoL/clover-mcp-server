@@ -65,16 +65,7 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = [
-    "src/clover_mcp/config.py",
-    "src/clover_mcp/errors.py",
-    "src/clover_mcp/windowing.py",
-    "src/clover_mcp/formatting.py",
-    "src/clover_mcp/shaping.py",
-    "src/clover_mcp/auth.py",
-    "src/clover_mcp/client.py",
-    "src/clover_mcp/observability.py",
-]
+files = ["src/clover_mcp"]
 
 # OpenTelemetry is an optional extra — don't require its stubs to type-check.
 [[tool.mypy.overrides]]
