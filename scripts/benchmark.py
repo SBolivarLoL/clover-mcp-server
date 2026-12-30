@@ -201,20 +201,18 @@ async def main() -> None:
     args = parser.parse_args()
 
     config = load_config()
-    if not config.sandbox:
+    if not config.sandbox or config.multi_merchant:
         print(
-            "Refusing to benchmark against a NON-sandbox config. Set CLOVER_SANDBOX=true.",
+            "Benchmark requires one sandbox merchant. Set CLOVER_SANDBOX=true.",
             file=sys.stderr,
         )
         sys.exit(2)
 
-    client = CloverClient(config)
     print("Running clover-mcp benchmark against the sandbox (read-only, throttled)…\n")
-
-    correctness = await _correctness(client)
-    latency = await _latency(client)
-    load = await _load(client)
-    await client.close()
+    async with CloverClient(config) as client:
+        correctness = await _correctness(client)
+        latency = await _latency(client)
+        load = await _load(client)
 
     results = {"correctness": correctness, "latency": latency, "load": load}
 
