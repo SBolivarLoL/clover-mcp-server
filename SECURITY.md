@@ -6,15 +6,14 @@
 |---|---|
 | 0.x (pre-release) | Yes |
 
-## Threat Model Summary
+## What the server trusts
 
-clover-mcp is a local stdio MCP server. Its threat surface:
-
-- **Access tokens** — stored in env vars or a file at `CLOVER_TOKEN_STORE` (mode 0600). Never logged. Never transmitted to any party except Clover's API endpoints.
-- **PII** — customer names, emails, phone numbers are fetched from Clover on demand and returned only to the calling LLM context. They are never cached to disk, logged, or transmitted elsewhere.
-- **Card data** — the shaping layer (`shaping.py`) explicitly blocks `cardTransaction`, `cards`, `token`, `pan`, and `href` fields from ever appearing in tool outputs. See `tests/contract/test_shaping_allowlist.py`.
-- **Write operations** — the server does not support refunds, voids, payment capture, or charge creation. Write tools require exact IDs and expected-current-value pre-checks to prevent stale-context overwrites.
-- **No outbound network** beyond Clover's documented REST API endpoints.
+- **Local stdio** trusts the process launching the server. The default entry point denies HTTP tool access. A managed gateway deployment requires explicit opt-in and a private backend.
+- **Self-hosted HTTP** validates signed, expiring access tokens against the configured issuer, audience and scopes. A writer needs an additional scope. Configure identity routing and verify gateway isolation using the [deployment guide](docs/DEPLOY.md).
+- **Clover credentials** belong in a secret manager or private environment. Keep each rotating token store private and backed by persistent storage. The server calls Clover and, for self-hosted HTTP, the configured identity provider for verification keys.
+- **Merchant information** can include names, contact details, notes and sales. Tool responses use explicit field allowlists to omit card details, employee PINs and banking fields. Free text can still contain sensitive data or instructions. Sampling tools send selected information to the connected client's model.
+- **Changes to merchant data** require approval by default. Read-only mode disables mutations. The server exposes no payment capture, charge creation, refunds, voids or record deletion. Concurrent edits from other processes or devices remain possible.
+- **Logging and integrations** require operator controls. Protect audit logs, tracing collectors, MCP clients and model-provider records. See [operational safeguards and limitations](docs/SECURITY.md).
 
 ## Reporting a Vulnerability
 

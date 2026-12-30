@@ -20,6 +20,8 @@
         { "name": "CLOVER_ACCESS_TOKEN", "description": "Clover API access token", "isRequired": true, "isSecret": true },
         { "name": "CLOVER_REGION", "description": "Clover API region: na | eu | la", "isRequired": false, "isSecret": false, "default": "na" },
         { "name": "CLOVER_SANDBOX", "description": "Use the Clover sandbox host when true", "isRequired": false, "isSecret": false, "default": "false" },
+        { "name": "CLOVER_READ_ONLY", "description": "Refuse mutations while permitting previews", "isRequired": false, "isSecret": false, "default": "false" },
+        { "name": "CLOVER_REQUIRE_ELICITATION", "description": "Require interactive approval for every write", "isRequired": false, "isSecret": false, "default": "true" },
         { "name": "CLOVER_AUTH_MODE", "description": "Auth mode: token | oauth_refresh", "isRequired": false, "isSecret": false, "default": "token" },
         { "name": "CLOVER_REFRESH_TOKEN", "description": "OAuth refresh token (oauth_refresh mode)", "isRequired": false, "isSecret": true },
         { "name": "CLOVER_OAUTH_CLIENT_ID", "description": "OAuth app client ID (oauth_refresh mode)", "isRequired": false, "isSecret": false },

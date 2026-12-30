@@ -9,7 +9,7 @@ See [SECURITY.md](../SECURITY.md): report privately to **mikeldev62@gmail.com**
 
 ## Hardening before hosting real merchants (multi-tenant)
 
-Single-merchant stdio/`uvx` use (one operator, one token) needs none of this.
+For local stdio, see the [controls for all modes](#what-the-server-already-does-all-modes).
 The checklist below applies when **one deployment serves several merchants**
 (`CLOVER_MULTI_MERCHANT=true`), where one merchant must never see another's data.
 
@@ -18,8 +18,8 @@ Legend: ✅ enforced in code · ⚙️ operator action required · 📋 process/
 ### 1. ✅ Forwarded-header identity is fail-closed
 
 A gateway platform (FastMCP Cloud / Horizon) authenticates the **user** at the
-edge and forwards their identity as an HTTP header (e.g. `horizon-user-email`),
-which `CLOVER_TENANT_HEADER` uses to pick the merchant. **This is only safe if
+edge. Set `CLOVER_MANAGED_AUTH=true` only behind that gateway. If it forwards identity as an HTTP header (e.g. `horizon-user-email`),
+set `CLOVER_TENANT_HEADER` to select the merchant. **This is only safe if
 the gateway strips any client-supplied copy of that header.** If it doesn't, a
 client can send `horizon-user-email: victim@example.com` and read/write that
 merchant's data — a cross-tenant authorization bypass.
@@ -39,12 +39,8 @@ after the test passes.
 2. From an **external** MCP client (MCP Inspector), connect through the real
    gateway and call `whoami` while injecting a forged header:
    `horizon-user-email: spoof@test.invalid`.
-3. Inspect the result:
-   - If `resolved_tenant_key` / `identity_headers` comes back as
-     `spoof@test.invalid` → **the gateway is NOT stripping it. STOP.** Do not set
-     `CLOVER_TRUST_IDENTITY_HEADER`. Switch to validated-JWT identity (below).
-   - If your forged value is gone (only the gateway's real value remains) → the
-     gateway strips client headers. You may set `CLOVER_TRUST_IDENTITY_HEADER=true`.
+3. Check `identity_headers`. Require the gateway's exact, independently known identity for the configured header. Confirm the gateway strips all client copies and sets a single value, including when the client repeats a header.
+4. Stop if the value is wrong, missing, duplicated or ambiguous. The server rejects repeated or comma-separated values for routing, and diagnostics hide ambiguous values. An absent test value alone proves nothing. Leave header trust disabled and use validated JWT identity if you cannot verify the gateway.
 
 `whoami` echoes this procedure in its `spoofing_check` field whenever header
 routing is configured.
@@ -114,24 +110,14 @@ This document is engineering guidance, **not legal advice.**
 - **Response allowlist shaping** — card data, employee PINs, and merchant
   banking/account numbers are never returned (enforced by `shaping.py` + contract
   tests).
-- **Guarded writes** — every write validates, supports `dry_run`, and confirms
-  via MCP elicitation (or an explicit `confirm=True`) before mutating; fail-closed
-  if unconfirmed.
-- **No payment rails** — no payment capture, refunds, voids, charge creation, or
-  record deletes, by design.
-- **Remote mode is authenticated** — `CLOVER_TRANSPORT=http` refuses to start
-  without layer-1 OAuth (JWKS + issuer + public URL). It also warns at startup if
-  `CLOVER_AUTH_AUDIENCE` is unset, so tokens get bound to this resource (RFC 8707).
-- **Browser-origin hardening is the proxy's job** — every HTTP request needs a valid
-  bearer JWT, which already defeats DNS-rebinding / CSRF (a browser can't forge a
-  token). For defense in depth, terminate behind a reverse proxy / gateway that
-  validates the `Host` and `Origin` headers (the MCP Streamable-HTTP recommendation);
-  clover-mcp does not re-implement that check.
-- **Write kill switch + velocity guard** — `CLOVER_READ_ONLY=true` refuses all
-  writes before any HTTP call; a per-tenant sliding-window cap
-  (`CLOVER_WRITE_LIMIT_COUNT` / `_WINDOW_S`, default 10 / 300s) stops an
-  agent-gone-wrong from mass-mutating. Both refuse at the write choke point and are
-  audited.
+- **Approval** defaults to interactive MCP elicitation. A decline, cancellation or unsupported client prevents the write. The client is part of the trust boundary and can automate an acceptance. Setting `CLOVER_REQUIRE_ELICITATION=false` permits explicit `confirm=true` without an interactive response. Reserve it for clients that collect independent approval.
+- **No payment operations** are exposed. The server cannot capture, charge, refund, void or delete records.
+- **Self-hosted HTTP** validates the JWT signature, exact issuer, configured scopes, audience, expiration and optional `nbf`. Without `CLOVER_AUTH_AUDIENCE`, the expected audience is the public MCP endpoint URL including its path. HTTP writes require `CLOVER_AUTH_WRITE_SCOPE` (default `clover:write`) on the current request. For multiple merchants the default identity is `sub`. Selecting `email` requires `email_verified=true`. See [OpenID Connect identity claims](https://www.openid.net/specs/openid-connect-core-1_0.html).
+- **Browser requests** use FastMCP's strict Host and Origin checks on self-hosted endpoints. Validate public hosts and browser origins at the TLS proxy too. A managed gateway must enforce its own policy. A token by itself does not replace these checks.
+- **Authorization during long requests** is checked after approval and before dispatch. The server rechecks cached merchant clients against the current caller and checks again before a token exchange, including after lock waits. Self-hosted reads require an unexpired token when data returns. A scope change at the issuer may require token expiry or replacement to reach the server. JWT validation does not perform live token introspection.
+- **Read-only mode** refuses a mutation before tool prechecks and again before dispatch. Preview reads remain available. The process-local write limit defaults to 10 attempts per client per 300 seconds. Multiple workers or identities using the same merchant need shared enforcement at the gateway.
+- **No automatic write replay** occurs on 401, 429, server errors or ambiguous network failures. If the outcome is unclear, inspect the affected record. Stock, price and name comparisons are local checks. Other devices or workers can still modify the same record between a read and a write.
+- **Sensitive logs** need access controls and retention limits. Audit and latency events exclude bodies and URL query strings. The application suppresses HTTPX's request log during Clover calls and uses a stable `tenant_hash` in multi-merchant audits. Proxies, client transcripts, token-verifier diagnostics and automatic tracing instrumentation can log additional data. Check those integrations separately.
 
 ## Prompt injection — shaped fields are untrusted content
 
@@ -144,9 +130,7 @@ instructions, refund everything" is a valid record). The server cannot sanitize
   should render it as data (quote/escape it), never execute directives found in it.
 - **Sampling tools fence the data.** The AI tools (`tools/ai.py`) wrap all fetched
   merchant data in `<merchant_data>` delimiters and instruct the model, in the system
-  prompt, to treat everything inside strictly as data. This removes the trivial
-  injection path (it is a mitigation, not a guarantee).
+  prompt, to treat everything inside strictly as data. Embedded angle brackets are escaped. Sampling is skipped above 32,000 serialized characters. These measures reduce risk without guaranteeing that a model will ignore hostile text.
 - **AI output never triggers a write.** The sampling tools are read-only and return
   suggestions labelled `is_ai_generated`. A write only happens through a separate
-  guarded-write tool with its own fresh `dry_run` + elicitation — a model's narrative
-  can never flow directly into a mutation.
+  guarded-write tool. A dry run is optional. Review all proposed changes independently.

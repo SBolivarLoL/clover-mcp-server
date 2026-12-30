@@ -1,20 +1,23 @@
 # Remote / hosted deployment (v2)
 
-The default install is **local stdio, single merchant** — nothing here is
-required for that. There are two ways to run it remotely:
+Local use defaults to stdio. For remote use, choose either a managed gateway or the built-in OAuth resource server.
 
-- **A. FastMCP Cloud / Horizon (recommended)** — the platform handles OAuth,
-  HTTPS, and transport for you. Your server just exposes the tools. **Use this
-  unless you need self-hosting.**
-- **B. Self-host with your own IdP** — you run the HTTP server and clover-mcp
-  acts as an OAuth 2.1 resource server validating your IdP's tokens.
+## Upgrading an existing deployment
 
----
+1. **Start read-only.** The example environment sets `CLOVER_READ_ONLY=true`. Leave this enabled during migration. Check `whoami` and a read for the expected merchant before enabling writes.
+2. **Check client approval support.** All 13 writes require MCP elicitation by default, including customer creation, price and stock changes. An unsupported or declined prompt refuses the write. Only a trusted client with its own approval UI should use `CLOVER_REQUIRE_ELICITATION=false` to enable `confirm=true`. A preview may read current values.
+3. **Check the token store.** Production still uses `~/.config/clover-mcp/tokens.json`. Sandbox now uses `~/.config/clover-mcp/sandbox-tokens.json`. Existing files are never copied automatically. Verify the merchant and environment of the latest rotated pair before pointing `CLOVER_TOKEN_STORE` at an existing file. Never use one store for both environments. When in doubt, authorize a fresh sandbox grant into a new path.
+4. **Choose the HTTP trust boundary.** A managed gateway needs explicit `CLOVER_MANAGED_AUTH=true` and a private backend. Self-hosted deployments use `CLOVER_TRANSPORT=http` or the factory. The stdio server denies HTTP access by default.
+5. **Update identity mappings.** Self-hosted routing defaults to the signed `sub` value. Existing email-based maps require `CLOVER_TENANT_CLAIM=email` and a boolean `email_verified=true` in the token. Match the exact assigned value. A custom claim must be an issuer-controlled, nonempty string. Verify the expected audience and grant a write scope only to approved writers.
+6. **Check deployment diagnostics.** Tenant headers, tenant claims and header trust require `CLOVER_MULTI_MERCHANT=true`. The `whoami` result omits other tenants' counts, composite identity headers and ambiguous values. Test an authenticated read to check Clover permissions on self-hosted HTTP. The health probe makes no Clover requests.
+7. **Update audit consumers.** Multi-merchant write records now contain `tenant_hash` in place of the raw tenant identity. Treat this stable pseudonym and resource IDs as sensitive.
 
 ## A. FastMCP Cloud / Horizon (managed auth)
 
 Horizon runs `fastmcp run <entrypoint>` and provides **built-in OAuth** — enable
-authentication during setup so only authenticated users in your org can connect.
+authentication during setup so only authorized users can connect. Block direct access
+to the backend. Set `CLOVER_MANAGED_AUTH=true` only after configuring the gateway.
+This option delegates access control, including writer authorization, to that gateway.
 You do **not** configure an IdP and you do **not** set any `CLOVER_AUTH_*`,
 `CLOVER_TRANSPORT`, or `CLOVER_PUBLIC_URL` vars — the platform owns auth/transport.
 
@@ -35,6 +38,8 @@ Requirements: pyproject.toml
 **Environment Variables** (single merchant — your own business):
 
 ```
+CLOVER_MANAGED_AUTH=true
+CLOVER_READ_ONLY=true
 CLOVER_MERCHANT_ID=<your Clover merchant id>
 CLOVER_ACCESS_TOKEN=<long-lived Clover API token>
 CLOVER_AUTH_MODE=token
@@ -56,6 +61,8 @@ and each merchant uses a **permanent API token** (no refresh-to-disk needed).
 its *gateway* and forwards the request to your server, so the identity usually
 arrives as an **HTTP header**, not a token. Deploy with:
 ```
+CLOVER_MANAGED_AUTH=true
+CLOVER_READ_ONLY=true
 CLOVER_MULTI_MERCHANT=true
 CLOVER_TENANTS_JSON={}
 ```
@@ -63,7 +70,7 @@ Connect (Inspector/client) and call the **`whoami`** tool. It returns the reques
 header *names* and the values of any recognized identity headers (no secrets):
 ```json
 { "authenticated": false,
-  "http_header_names": ["host","x-forwarded-email","x-forwarded-user", ...],
+  "http_header_names": ["host","x-forwarded-email","x-forwarded-user"],
   "identity_headers": {"x-forwarded-email": "you@store.com"} }
 ```
 Pick the header that carries your identity (e.g. `x-forwarded-email`) and set
@@ -75,7 +82,7 @@ Pick the header that carries your identity (e.g. `x-forwarded-email`) and set
 
 **Step 2 — provide the tenant map.** Set `CLOVER_TENANT_HEADER` (or
 `CLOVER_TENANT_CLAIM`) to the identity source from step 1, then `CLOVER_TENANTS_JSON`
-to a JSON object keyed by that identity value, each entry holding the merchant's
+to a JSON object keyed by that identity value. Complete the [gateway verification](SECURITY.md) before enabling header trust. Each entry holds the merchant’s
 **permanent** token:
 ```
 CLOVER_TENANT_HEADER=x-forwarded-email
@@ -113,7 +120,7 @@ per-merchant routing on top. Use entrypoint `server.py:create_server` (fail-clos
 ```
 MCP client ──token──> clover-mcp (resource server) ──validates JWT──> your IdP (JWKS)
                             │
-                            └─ merchant id from token claim ─> merchant store ─> Clover API
+                            └─ identity from token claim ─> tenant map ─> Clover API
 ```
 
 ### What you must decide / provide
@@ -125,9 +132,11 @@ MCP client ──token──> clover-mcp (resource server) ──validates JWT�
    for Auth0, Clerk, WorkOS, AWS Cognito, Azure, Keycloak, Google, Descope,
    Supabase, Scalekit, PropelAuth. Create an API/app there and note its
    **issuer**, **JWKS URI**, and the **audience** you'll mint tokens for.
-3. **A merchant claim**: configure the IdP to put each user's Clover merchant id
-   into a token claim (default name `clover_merchant_id`). This is how a request
-   is bound to one merchant's data.
+3. **Identity and write authorization.** For multiple merchants, map the
+   issuer's stable subject to one merchant. Use `CLOVER_TENANT_CLAIM` only for
+   an explicit alternative. Set the base scopes required by every caller in
+   `CLOVER_AUTH_SCOPES`. Grant `clover:write` separately to authorized writers.
+   An interactive prompt cannot grant a missing scope.
 4. **A distributable Clover app** + a place to store each merchant's Clover
    refresh token (the merchant store — see below). Each merchant installs your
    Clover app once; you record their token.
@@ -140,10 +149,13 @@ MCP client ──token──> clover-mcp (resource server) ──validates JWT�
 | `CLOVER_PUBLIC_URL` | yes | this server's public https URL, e.g. `https://mcp.acme.com` |
 | `CLOVER_AUTH_ISSUER` | yes | your IdP issuer URL (advertised in PRM) |
 | `CLOVER_AUTH_JWKS_URI` | yes | your IdP JWKS endpoint (token signature keys) |
-| `CLOVER_AUTH_AUDIENCE` | recommended | expected token audience |
+| `CLOVER_AUTH_AUDIENCE` | optional | expected audience, default public URL plus endpoint path (for example `https://mcp.acme.com/mcp`) |
+| `CLOVER_AUTH_WRITE_SCOPE` | optional | single scope additionally required for mutations, default `clover:write` |
+| `CLOVER_REQUIRE_ELICITATION` | optional | interactive approval is required by default |
+| `CLOVER_MANAGED_AUTH` | gateway only | explicit gateway authentication, incompatible with self-hosted HTTP |
 | `CLOVER_AUTH_SCOPES` | optional | required scopes, space/comma separated |
 | `CLOVER_MULTI_MERCHANT` | for SaaS | `true` to route by token claim |
-| `CLOVER_TENANT_CLAIM` | optional | validated JWT claim whose value keys the tenant map; empty defaults to email, then subject |
+| `CLOVER_TENANT_CLAIM` | optional | validated JWT claim whose value keys the tenant map; defaults to `sub`. Email routing requires verified email |
 | `CLOVER_TENANT_HEADER` | managed gateway only | gateway-injected identity header used instead of a JWT claim |
 | `CLOVER_TRUST_IDENTITY_HEADER` | required with tenant header | explicit opt-in after verifying the gateway strips spoofed client copies |
 | `CLOVER_MERCHANT_STORE` | multi-merchant | path to the per-merchant credentials JSON |
@@ -154,17 +166,41 @@ MCP client ──token──> clover-mcp (resource server) ──validates JWT�
 
 The server **refuses to start** in http mode unless `CLOVER_AUTH_JWKS_URI`,
 `CLOVER_AUTH_ISSUER`, and `CLOVER_PUBLIC_URL` are all set — a remote MCP server
-must not run unauthenticated.
+must authenticate every caller. Tokens require a valid signature, issuer, audience,
+configured base scopes and a future integer `exp`. If present, `nbf` must be an
+integer timestamp no later than the current time. Use an access token intended
+for this MCP resource. See [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
+
+Use the public HTTPS base URL without the MCP endpoint path. FastMCP appends
+`CLOVER_HTTP_PATH` when advertising the resource. The ASGI mount path must match.
+The self-hosted server enables FastMCP's strict Host and Origin checks. Forward
+the public Host and HTTPS scheme from a trusted TLS proxy. Restrict direct backend
+access, validate allowed hosts at the proxy and reject unexpected browser origins.
+See [MCP transport security](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
+
+A minimal self-hosted example for one merchant follows. Supply the merchant ID
+and Clover token through your secret manager.
+
+```dotenv
+CLOVER_TRANSPORT=http
+CLOVER_PUBLIC_URL=https://pos.example.com
+CLOVER_HTTP_PATH=/mcp
+CLOVER_AUTH_ISSUER=https://identity.example.com/
+CLOVER_AUTH_JWKS_URI=https://identity.example.com/.well-known/jwks.json
+CLOVER_AUTH_SCOPES=clover:read
+CLOVER_AUTH_WRITE_SCOPE=clover:write
+CLOVER_READ_ONLY=true
+```
 
 ## Merchant store
 
 `CLOVER_MERCHANT_STORE` points at a JSON file keyed by the authenticated tenant
-identity selected by `CLOVER_TENANT_CLAIM` (or email/subject fallback), or by
+identity selected by `CLOVER_TENANT_CLAIM` (default `sub`), or by
 the trusted gateway header when `CLOVER_TENANT_HEADER` is configured:
 
 ```json
 {
-  "owner@example.com": {
+  "user-123": {
     "merchant_id": "MERCHANTID1",
     "access_token": "...",
     "refresh_token": "...",
@@ -185,6 +221,14 @@ Refresh mode requires `refresh_token`/`refresh_token_env` and
 bootstrapped from the refresh token. Invalid regions and credentials fail
 closed on the first request for that tenant.
 
+The environment map overlays the file. To revoke an identity, remove it from
+every source. Replace the file atomically and verify the change using a fresh
+request. A changed or unreadable file cannot authorize a new request through
+a cached client. The server rechecks the mapping before dispatch, including
+after an approval prompt. Operations already sent to Clover may still complete.
+Restart workers for changes to injected environment values and to release old
+client pools and cached credentials.
+
 Rotated refresh tokens are written to a digest-named `tokens-v2-<digest>.json`
 next to this file. The digest binds the complete tenant identity to its merchant
 and Clover environment, avoiding punctuation and case collisions. A flat file is fine
@@ -200,7 +244,7 @@ latest rotated token pair and migrate it to the path returned by
 `tenant_config(...).token_store`. Do not rely on an old seed refresh token after
 it has been used. Keep old files until the migration is verified; do not blindly
 copy a shared file into multiple tenant stores. Static-token tenants and the
-single-merchant `CLOVER_TOKEN_STORE` path are unaffected.
+single-merchant production path are unaffected by this filename migration.
 
 Multiple replicas may share one token store on a POSIX filesystem: each refresh
 takes an exclusive `flock` on the store and re-reads under the lock, so two
@@ -316,7 +360,6 @@ Sources: [Clover environments](https://docs.clover.com/dev/docs/clover-environme
 [Test merchants](https://docs.clover.com/dev/docs/use-test-merchants-dashboard) ·
 [Global developer platform](https://docs.clover.com/dev/docs/global-developer-platform-get-started)
 
-## Still local? Do nothing.
+## Local use
 
-`uvx clover-mcp` (stdio, single merchant) is unchanged and needs none of the
-above.
+Local stdio requires no HTTP configuration. Review the approval and sandbox store changes in the [upgrade checklist](#upgrading-an-existing-deployment).

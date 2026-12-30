@@ -3,6 +3,8 @@
 Two ways to demo clover-mcp: a **runnable script** (fastest) and a **narrated
 walkthrough** for a live session or screen recording.
 
+Use one sandbox merchant with sample records. Set `CLOVER_SANDBOX=true`. Keep `CLOVER_READ_ONLY=true` for the script. The walkthrough only needs write access if you intend to apply the price change.
+
 ## Option A — runnable demo (30 seconds)
 
 ```bash
@@ -10,7 +12,7 @@ uv run python scripts/demo.py
 ```
 
 Narrates a real operator session against your sandbox — merchant, today's sales,
-low stock, catalog, a customer lookup, and a **dry-run price change** — all
+low stock, catalog, a customer count, and a **dry-run price change** — all
 read-only or dry-run, so nothing is mutated. Sample output:
 
 ```
@@ -37,9 +39,17 @@ See [DEPLOY.md](DEPLOY.md) / the README for connecting the client.
 | 4:15–4:45 | **What it won't do** | State on camera: *"It can't capture payments, refund, void, or delete — those stay in the Clover dashboard."* Optionally show a refund request declined by design. |
 | 4:45–5:00 | **Observability** | `CLOVER_LATENCY_LOG=true` shows per-call latency; writes emit an audit line; OTel spans with the `otel` extra. Close on the [architecture diagram](ARCHITECTURE.md). |
 
+## Optional sandbox setup and recovery
+
+The separate `scripts/seed_sandbox.py` script creates real sandbox records. Use an isolated test merchant. Seeding requires writes enabled and a budget of at least 12 writes for the run. Verification can run read-only. Cleanup issues deletes for recorded parent resources.
+
+- Run `python scripts/seed_sandbox.py seed` once, then `python scripts/seed_sandbox.py verify` and `python scripts/seed_sandbox.py cleanup` as needed. Keep the same merchant and checkout. Do not run concurrent seed or cleanup processes.
+- Keep `scripts/.seed_state.json` private. The script records each successful parent creation and removal. An existing record blocks reseeding. It refuses records for other merchants and legacy records missing a merchant ID.
+- If a call loses its reply or saving a record fails, inspect the sandbox before continuing. A remote change can succeed before its ID reaches disk. Reconcile older records manually and restore read-only settings when done.
+
 ## What to emphasize
 
-- **Safe by default** — allowlist shaping (no card/PII/PIN leakage), read-mostly.
+- **Privacy** — allowlists omit payment card fields and employee PINs. Authorized lookups can return personal information. Use fictional customers in recordings.
 - **Guarded writes** — dry-run + confirmation + optimistic-lock + bounds; no
   payment rails, no deletes.
 - **Production-shaped** — OAuth 2.1 resource server, multi-tenant isolation, audit

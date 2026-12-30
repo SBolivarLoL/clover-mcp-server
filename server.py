@@ -1,11 +1,8 @@
-"""FastMCP Cloud entrypoint (repo root).
+"""FastMCP entry points. See docs/DEPLOY.md.
 
-Deploy with entrypoint  ``server.py:create_server``  —  a fail-closed factory
-that always builds the OAuth resource server and refuses to start without an IdP
-(so a hosted HTTP deploy can never serve unauthenticated). See docs/DEPLOY.md.
-
-``server.py:mcp`` is also exported for local/inferred use, but on a hosted
-deploy prefer the factory.
+Self-hosted HTTP uses server.py:create_server with a configured issuer.
+A managed platform uses server.py:mcp with CLOVER_MANAGED_AUTH=true only
+behind an authenticating gateway. The default stdio object denies HTTP.
 """
 
 from clover_mcp.server import create_server, mcp
