@@ -7,25 +7,12 @@ iterate employees and aggregate.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
 from typing import Any
 
-from clover_mcp.client import CloverClient
+from clover_mcp.client import MAX_CONCURRENT_REQUESTS, CloverClient, gather_reads, page_elements
 from clover_mcp.shaping import shape_employee, shape_role, shape_shift
-from clover_mcp.windowing import date_to_ms, split_window
-
-
-def _today_utc() -> date:
-    return datetime.now(tz=UTC).date()
-
-
-def _parse_date(value: str, param_name: str) -> date:
-    try:
-        return date.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(
-            f"{param_name} must be an ISO-8601 date (YYYY-MM-DD), got {value!r}"
-        ) from exc
+from clover_mcp.validation import validate_id, validate_page
+from clover_mcp.windowing import date_bounds, date_to_ms
 
 
 async def list_employees(
@@ -37,11 +24,10 @@ async def list_employees(
 
     Requires EMPLOYEES_R.
     """
-    if limit < 1 or limit > 100:
-        raise ValueError("limit must be between 1 and 100")
+    validate_page(limit, offset)
 
     body = await client.get("/employees", limit=limit, offset=offset)
-    elements: list[dict[str, Any]] = body.get("elements", [])
+    elements = page_elements(body)
     return {
         "employees": [shape_employee(el) for el in elements],
         "count": len(elements),
@@ -55,8 +41,7 @@ async def get_employee(client: CloverClient, employee_id: str) -> dict[str, Any]
 
     Requires EMPLOYEES_R.
     """
-    if not employee_id or not employee_id.strip():
-        raise ValueError("employee_id must not be empty")
+    validate_id(employee_id, "employee_id")
     raw = await client.get(f"/employees/{employee_id}")
     return shape_employee(raw)
 
@@ -77,17 +62,53 @@ async def _shifts_for_employee(
     employee_id: str,
     ts_filters: list[str],
     employee_name: str | None = None,
+    *,
+    active_only: bool = False,
 ) -> list[dict[str, Any]]:
+    validate_id(employee_id, "employee_id")
     params: dict[str, Any] = {"filter": ts_filters} if ts_filters else {}
     out: list[dict[str, Any]] = []
     async for raw in client.iterate(f"/employees/{employee_id}/shifts", limit=100, **params):
+        if active_only and raw.get("outTime"):
+            continue
         shaped = shape_shift(raw)
+        if not shaped.get("employee_id"):
+            shaped["employee_id"] = employee_id
         # The shift payload carries only employee.id; fill the name when the
         # caller already has the employee record (avoids a per-shift lookup).
         if employee_name and not shaped.get("employee_name"):
             shaped["employee_name"] = employee_name
         out.append(shaped)
     return out
+
+
+async def _all_shifts(
+    client: CloverClient, filters: list[str], *, active_only: bool = False
+) -> list[dict[str, Any]]:
+    """At most one batch of employees is scheduled, in directory order."""
+    shifts: list[dict[str, Any]] = []
+    batch: list[dict[str, Any]] = []
+
+    async def collect() -> None:
+        groups = await gather_reads(
+            *(
+                _shifts_for_employee(
+                    client, emp["id"], filters, emp.get("name"), active_only=active_only
+                )
+                for emp in batch
+            )
+        )
+        for group in groups:
+            shifts.extend(group)
+        batch.clear()
+
+    async for employee in client.iterate("/employees", limit=100):
+        batch.append(shape_employee(employee))
+        if len(batch) == MAX_CONCURRENT_REQUESTS:
+            await collect()
+    if batch:
+        await collect()
+    return shifts
 
 
 async def list_shifts(
@@ -100,33 +121,19 @@ async def list_shifts(
 
     Without `employee_id`, iterates all employees and aggregates their shifts
     (one extra request per employee — fine for a single small-business merchant).
-    Date filtering uses 90-day windowing on the shift `inTime`.
+    Date filtering uses the shift start time in UTC.
 
     Requires EMPLOYEES_R.
     """
     ts_filters: list[str] = []
-    if date_from or date_to:
-        today = _today_utc()
-        d_from = _parse_date(date_from, "date_from") if date_from else today
-        d_to = _parse_date(date_to, "date_to") if date_to else today
-        if d_from > d_to:
-            raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
-        # Single window is enough for the filter strings; Clover ANDs repeated filters.
-        # ponytail: shifts span days, not the 90-day cap of orders/payments — one
-        # createdTime/inTime range covers any realistic query; split_window kept for parity.
-        chunks = split_window(d_from, d_to)
-        ts_from = date_to_ms(chunks[0][0], end_of_day=False)
-        ts_to = date_to_ms(chunks[-1][1], end_of_day=True)
-        ts_filters = [f"inTime>={ts_from}", f"inTime<={ts_to}"]
+    if date_from is not None or date_to is not None:
+        start, end = date_bounds(date_from, date_to)
+        ts_filters = [f"inTime>={date_to_ms(start)}", f"inTime<={date_to_ms(end, end_of_day=True)}"]
 
-    if employee_id:
+    if employee_id is not None:
         shifts = await _shifts_for_employee(client, employee_id, ts_filters)
     else:
-        shifts = []
-        async for emp in client.iterate("/employees", limit=100):
-            shifts.extend(
-                await _shifts_for_employee(client, emp["id"], ts_filters, emp.get("name"))
-            )
+        shifts = await _all_shifts(client, ts_filters)
 
     return {"shifts": shifts, "count": len(shifts)}
 
@@ -138,9 +145,5 @@ async def list_active_shifts(client: CloverClient) -> dict[str, Any]:
 
     Requires EMPLOYEES_R.
     """
-    active: list[dict[str, Any]] = []
-    async for emp in client.iterate("/employees", limit=100):
-        for shift in await _shifts_for_employee(client, emp["id"], [], emp.get("name")):
-            if not shift.get("outTime"):
-                active.append(shift)
+    active = await _all_shifts(client, [], active_only=True)
     return {"shifts": active, "count": len(active)}

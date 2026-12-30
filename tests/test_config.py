@@ -49,6 +49,38 @@ def test_token_mode_ok(clean_env: pytest.MonkeyPatch) -> None:
     assert cfg.access_token == "tok"
 
 
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "CLOVER_READ_ONLY",
+        "CLOVER_REQUIRE_ELICITATION",
+        "CLOVER_SANDBOX",
+        "CLOVER_MULTI_MERCHANT",
+        "CLOVER_MANAGED_AUTH",
+        "CLOVER_TRUST_IDENTITY_HEADER",
+    ],
+)
+def test_invalid_safety_switch_aborts_startup(clean_env, setting):
+    clean_env.setenv("CLOVER_MERCHANT_ID", "M1")
+    clean_env.setenv("CLOVER_ACCESS_TOKEN", "tok")
+    clean_env.setenv(setting, "treu")
+    with pytest.raises(RuntimeError, match=setting):
+        load_config()
+
+
+def test_config_hides_secrets_and_sets_approval_defaults(clean_env):
+    clean_env.setenv("CLOVER_MERCHANT_ID", "M1")
+    for var in ("ACCESS_TOKEN", "REFRESH_TOKEN", "OAUTH_CLIENT_SECRET"):
+        clean_env.setenv("CLOVER_" + var, "sensitive-" + var)
+    cfg = load_config()
+    assert "sensitive" not in repr(cfg)
+    assert cfg.require_elicitation
+    clean_env.setenv("CLOVER_TRANSPORT", "http")
+    assert load_config().require_elicitation
+    clean_env.setenv("CLOVER_REQUIRE_ELICITATION", "false")
+    assert not load_config().require_elicitation
+
+
 def test_oauth_refresh_missing_everything_errors(
     clean_env: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

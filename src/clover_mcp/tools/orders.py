@@ -7,13 +7,19 @@ get_order expands lineItems and payments but never customers.cards.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from clover_mcp.client import CloverClient
 from clover_mcp.confirm import confirm_write, confirmation_required
-from clover_mcp.shaping import _shape_line_item, project, shape_order, shape_order_discount
-from clover_mcp.windowing import date_to_ms, split_window
+from clover_mcp.shaping import (
+    _shape_line_item,
+    project,
+    shape_discount,
+    shape_order,
+    shape_order_discount,
+)
+from clover_mcp.validation import validate_id
+from clover_mcp.windowing import date_bounds, date_to_ms, split_window
 
 if TYPE_CHECKING:
     from fastmcp import Context
@@ -22,20 +28,6 @@ _DEFAULT_LIMIT = 50
 
 # States documented in the Clover API
 _VALID_STATES = frozenset({"open", "paid", "refunded", "partially_refunded"})
-
-
-def _today_utc() -> date:
-    return datetime.now(tz=UTC).date()
-
-
-def _parse_date(value: str, param_name: str) -> date:
-    """Parse an ISO-8601 date string (YYYY-MM-DD)."""
-    try:
-        return date.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(
-            f"{param_name} must be an ISO-8601 date (YYYY-MM-DD), got {value!r}"
-        ) from exc
 
 
 async def list_orders(
@@ -65,12 +57,7 @@ async def list_orders(
     if state is not None and state not in _VALID_STATES:
         raise ValueError(f"state must be one of {sorted(_VALID_STATES)}, got {state!r}")
 
-    today = _today_utc()
-    d_from = _parse_date(date_from, "date_from") if date_from else today
-    d_to = _parse_date(date_to, "date_to") if date_to else today
-
-    if d_from > d_to:
-        raise ValueError(f"date_from ({d_from}) must be ≤ date_to ({d_to})")
+    d_from, d_to = date_bounds(date_from, date_to)
 
     results: list[dict[str, Any]] = []
 
@@ -110,13 +97,14 @@ async def get_order(
 
     This tool is read-only and does NOT modify any order state.
     """
-    if not order_id or not order_id.strip():
-        raise ValueError("order_id must not be empty")
+    validate_id(order_id, "order_id")
 
     raw = await client.get(
         f"/orders/{order_id}",
         expand="lineItems.modifications,lineItems.discounts,payments,discounts",
     )
+    if "id" in raw and raw["id"] != order_id:
+        raise ValueError("Clover returned a different order than requested.")
     return shape_order(raw)
 
 
@@ -160,6 +148,7 @@ async def create_order(
     confirm=True) before POSTing. Add items with add_line_item. Requires ORDERS_W.
     Does NOT take payment — this server never captures payments.
     """
+    client.check_write_allowed("POST", "/orders", dry_run=dry_run)
     body: dict[str, Any] = {}
     if note and note.strip():
         body["note"] = note.strip()
@@ -167,7 +156,14 @@ async def create_order(
     if dry_run:
         return {"ok": True, "dry_run": True, "would_post_path": "/orders", "would_post_body": body}
 
-    approved, how = await confirm_write(ctx, "Create a new open order?", confirm=confirm)
+    approved, how = await confirm_write(
+        client,
+        ctx,
+        f"Create a new open order with note {body['note']!r}?"
+        if body
+        else "Create a new open order?",
+        confirm=confirm,
+    )
     if not approved:
         return confirmation_required(how)
 
@@ -189,10 +185,9 @@ async def add_line_item(
     Previews on dry_run, then asks for confirmation (MCP elicitation, or
     confirm=True) before POSTing. Requires ORDERS_W. Does NOT take payment.
     """
-    if not order_id or not order_id.strip():
-        raise ValueError("order_id must not be empty")
-    if not item_id or not item_id.strip():
-        raise ValueError("item_id must not be empty")
+    validate_id(order_id, "order_id")
+    validate_id(item_id, "item_id")
+    client.check_write_allowed("POST", f"/orders/{order_id}/line_items", dry_run=dry_run)
 
     path = f"/orders/{order_id}/line_items"
     body = {"item": {"id": item_id}}
@@ -200,7 +195,7 @@ async def add_line_item(
         return {"ok": True, "dry_run": True, "would_post_path": path, "would_post_body": body}
 
     approved, how = await confirm_write(
-        ctx, f"Add item {item_id} to order {order_id}?", confirm=confirm
+        client, ctx, f"Add item {item_id} to order {order_id}?", confirm=confirm
     )
     if not approved:
         return confirmation_required(how)
@@ -247,8 +242,11 @@ async def apply_order_discount(
     Previews on dry_run, then asks for confirmation (MCP elicitation, or
     confirm=True) before POSTing. Requires ORDERS_W.
     """
-    if not order_id or not order_id.strip():
-        raise ValueError("order_id must not be empty")
+    validate_id(order_id, "order_id")
+    client.check_write_allowed("POST", f"/orders/{order_id}/discounts", dry_run=dry_run)
+
+    if catalogue_discount_id is not None:
+        validate_id(catalogue_discount_id, "catalogue_discount_id")
 
     sources = [percentage is not None, amount_cents is not None, catalogue_discount_id is not None]
     if sum(sources) != 1:
@@ -256,13 +254,15 @@ async def apply_order_discount(
             "exactly one of percentage, amount_cents, or catalogue_discount_id must be given"
         )
 
-    if percentage is not None and not (1 <= percentage <= 100):
+    if percentage is not None and not (type(percentage) is int and 1 <= percentage <= 100):
         return {
             "ok": False,
             "reason": "bounds_violation",
             "message": f"percentage {percentage} is out of bounds (must be 1 – 100).",
         }
-    if amount_cents is not None and not (1 <= amount_cents <= _DISCOUNT_AMOUNT_MAX):
+    if amount_cents is not None and not (
+        type(amount_cents) is int and 1 <= amount_cents <= _DISCOUNT_AMOUNT_MAX
+    ):
         return {
             "ok": False,
             "reason": "bounds_violation",
@@ -274,14 +274,32 @@ async def apply_order_discount(
     # Pre-check: fetch the order for a diff-style preview. Clover computes no
     # order total server-side, so we sum lineItems[].price ourselves and say so.
     order = await get_order(client, order_id)
-    subtotal_cents = sum(li.get("price", 0) for li in order.get("line_items", []))
+    if order.get("state") in {
+        "paid",
+        "refunded",
+        "partially_refunded",
+        "closed",
+        "voided",
+        "cancelled",
+    }:
+        return {
+            "ok": False,
+            "reason": "order_not_open",
+            "message": "Select an open order to discount.",
+        }
+    prices = [li.get("price") for li in order.get("line_items", [])]
+    if any(type(price) is not int for price in prices):
+        raise ValueError("Cannot verify the order subtotal. Check the line-item prices.")
+    subtotal_cents = sum(prices)
     current_discounts = order.get("discounts", [])
 
     body: dict[str, Any] = {}
     if catalogue_discount_id is not None:
-        catalogue_raw = await client.get("/discounts")
-        elements: list[dict[str, Any]] = catalogue_raw.get("elements", [])
-        match = next((d for d in elements if d.get("id") == catalogue_discount_id), None)
+        match = None
+        async for discount in client.iterate("/discounts"):
+            if discount.get("id") == catalogue_discount_id:
+                match = shape_discount(discount)
+                break
         if match is None:
             return {
                 "ok": False,
@@ -291,22 +309,24 @@ async def apply_order_discount(
         cat_name = match.get("name")
         cat_percentage = match.get("percentage")
         cat_amount = match.get("amount")
-        if cat_percentage is None and cat_amount is None:
+        if cat_amount is None and type(cat_percentage) is int and 1 <= cat_percentage <= 100:
+            body["percentage"] = cat_percentage
+        elif (
+            cat_percentage is None
+            and type(cat_amount) is int
+            and 1 <= abs(cat_amount) <= _DISCOUNT_AMOUNT_MAX
+        ):
+            # The order endpoint requires a negative fixed discount.
+            body["amount"] = -abs(cat_amount)
+        else:
             return {
                 "ok": False,
                 "reason": "invalid_catalogue_discount",
-                "message": (
-                    f"Catalogue discount {catalogue_discount_id!r} has neither "
-                    "percentage nor amount set — cannot apply it."
-                ),
+                "message": "Catalogue discount must have exactly one valid percentage or fixed amount.",
             }
         body["discount"] = {"id": catalogue_discount_id}
-        if cat_name is not None:
+        if isinstance(cat_name, str) and cat_name:
             body["name"] = cat_name
-        if cat_percentage is not None:
-            body["percentage"] = cat_percentage
-        else:
-            body["amount"] = cat_amount
     elif percentage is not None:
         if name:
             body["name"] = name
@@ -340,7 +360,7 @@ async def apply_order_discount(
         }
 
     approved, how = await confirm_write(
-        ctx, f"Apply discount to order {order_id}: {body}?", confirm=confirm
+        client, ctx, f"Apply discount to order {order_id}: {body}?", confirm=confirm
     )
     if not approved:
         return confirmation_required(how)

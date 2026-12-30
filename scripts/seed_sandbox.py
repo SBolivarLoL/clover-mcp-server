@@ -44,7 +44,7 @@ def _save_state(state: dict[str, Any]) -> None:
 
 def _require_sandbox() -> CloverClient:
     config = load_config()
-    if not config.sandbox:
+    if not config.sandbox or config.multi_merchant:
         sys.exit("REFUSED: CLOVER_SANDBOX is not true. This script only runs against the sandbox.")
     return CloverClient(config)
 

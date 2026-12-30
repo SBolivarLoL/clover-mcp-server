@@ -19,7 +19,9 @@ import hashlib
 import json
 import os
 import sys
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from clover_mcp.config import Config
 
@@ -36,6 +38,12 @@ def build_auth_provider(config: Config) -> Any | None:
     if config.transport != "http":
         return None
 
+    if config.managed_auth or config.tenant_header:
+        raise RuntimeError(
+            "Self-hosted HTTP requires validated JWT claims. Use CLOVER_TENANT_CLAIM "
+            "instead of a gateway identity header and disable CLOVER_MANAGED_AUTH."
+        )
+
     required = {
         "CLOVER_AUTH_JWKS_URI": config.auth_jwks_uri,
         "CLOVER_AUTH_ISSUER": config.auth_issuer,
@@ -49,27 +57,59 @@ def build_auth_provider(config: Config) -> Any | None:
             + ". Refusing to serve an unauthenticated remote MCP server."
         )
 
-    # SECURITY (RFC 8707, defense in depth): without an audience the verifier accepts
-    # any validly-signed token from the issuer — a token minted for a *different*
-    # resource served by the same IdP could be replayed here. Warn (don't fail: some
-    # single-app IdPs don't set aud) so the operator can bind it.
-    if not config.auth_audience:
+    for name, url in required.items():
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or "*" in parts.netloc
+            or "%" in parts.netloc
+            or parts.username is not None
+            or parts.fragment
+            or parts.query
+            or "\\" in url
+            or any(part in (".", "..") for part in parts.path.split("/"))
+            or any(ch.isspace() for ch in url)
+        ):
+            raise RuntimeError(
+                f"{name} must be an HTTPS URL without credentials, query or fragment"
+            )
+
+    # Match the protected resource advertised by FastMCP, including its path.
+    # An explicit IdP-specific audience always takes precedence.
+    audience = config.auth_audience
+    if not audience:
+        audience = f"{config.public_url.rstrip('/')}/{config.http_path.lstrip('/')}"
         print(
-            "WARNING: CLOVER_TRANSPORT=http without CLOVER_AUTH_AUDIENCE — bearer tokens are "
-            "not audience-bound (RFC 8707). Set CLOVER_AUTH_AUDIENCE to this server's resource "
-            "identifier so tokens issued for other resources can't be replayed here.",
+            "CLOVER_AUTH_AUDIENCE unset. Requiring the public MCP endpoint URL as the audience.",
             file=sys.stderr,
         )
 
     # Imported lazily so stdio installs never pay for the auth stack.
-    from fastmcp.server.auth import RemoteAuthProvider
+    from fastmcp.server.auth import AccessToken, RemoteAuthProvider
     from fastmcp.server.auth.providers.jwt import JWTVerifier
 
+    class AccessTokenVerifier(JWTVerifier):
+        async def verify_token(self, token: str) -> AccessToken | None:
+            # Keep validation of the signature, issuer, audience and scopes in
+            # FastMCP. Its generic verifier permits tokens without an expiry.
+            verified = await super().verify_token(token)
+            if verified is None:
+                return None
+            claims = verified.claims
+            now = time.time()
+            expiry = claims.get("exp")
+            if type(expiry) is not int or expiry <= now:
+                return None
+            if "nbf" in claims and (type(claims["nbf"]) is not int or claims["nbf"] > now):
+                return None
+            return verified
+
     scopes = list(config.auth_scopes) or None
-    verifier = JWTVerifier(
+    verifier = AccessTokenVerifier(
         jwks_uri=config.auth_jwks_uri,
         issuer=config.auth_issuer,
-        audience=config.auth_audience or None,
+        audience=audience,
         required_scopes=scopes,
     )
     # Pydantic coerces the issuer str into AnyHttpUrl at runtime; a list[Any]
@@ -79,7 +119,7 @@ def build_auth_provider(config: Config) -> Any | None:
         token_verifier=verifier,
         authorization_servers=authorization_servers,
         base_url=config.public_url,
-        scopes_supported=scopes,
+        scopes_supported=list(dict.fromkeys((*config.auth_scopes, config.auth_write_scope))),
         resource_name="Clover POS MCP",
     )
 
@@ -99,26 +139,42 @@ def build_auth_provider(config: Config) -> Any | None:
 # (auth_mode "token", the default here) so no refresh-to-disk is needed.
 
 
+def _tenant_map(raw: str, source: str) -> dict[str, Any]:
+    """Reject ambiguous or malformed provisioning instead of silently choosing an entry."""
+
+    def unique(entries: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in entries:
+            if key in result:
+                raise RuntimeError(f"{source} contains duplicate JSON keys")
+            result[key] = value
+        return result
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique)
+    except ValueError:
+        raise RuntimeError(f"{source} is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{source} must be a JSON object")
+    return data
+
+
 def load_tenants(config: Config) -> dict[str, Any]:
     """Load the tenant map (file store overlaid by the env blob)."""
     tenants: dict[str, Any] = {}
 
-    if config.merchant_store and config.merchant_store.exists():
-        try:
-            data = json.loads(config.merchant_store.read_text())
-            if isinstance(data, dict):
-                tenants.update(data)
-        except Exception:  # noqa: BLE001 — a broken file shouldn't crash the server
-            pass
+    try:
+        raw = config.merchant_store.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        pass  # An env-only deployment needs no file.
+    except (OSError, UnicodeError):
+        raise RuntimeError("Cannot read CLOVER_MERCHANT_STORE") from None
+    else:
+        tenants.update(_tenant_map(raw, "CLOVER_MERCHANT_STORE"))
 
     raw = os.getenv("CLOVER_TENANTS_JSON", "").strip()
     if raw:
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"CLOVER_TENANTS_JSON is not valid JSON: {exc}") from exc
-        if isinstance(data, dict):
-            tenants.update(data)
+        tenants.update(_tenant_map(raw, "CLOVER_TENANTS_JSON"))
 
     return tenants
 
@@ -126,19 +182,22 @@ def load_tenants(config: Config) -> dict[str, Any]:
 def tenant_key(claims: dict[str, Any] | None, subject: str | None, claim_name: str) -> str:
     """The identity value that selects a tenant.
 
-    If ``claim_name`` is set, use that claim; otherwise fall back to the ``email``
-    claim and then the token subject. Raises if the token identifies nobody —
-    never default to another tenant's data.
+    Default to the validated subject. Never silently switch identity namespaces
+    based on the presence or absence of a claim on an individual request.
     """
     claims = claims or {}
-    value = claims.get(claim_name) if claim_name else (claims.get("email") or subject)
-    if not value:
-        which = repr(claim_name) if claim_name else "email/subject"
+    claim = claim_name or "sub"
+    if claim == "email" and claims.get("email_verified") is not True:
         raise PermissionError(
-            f"Authenticated token carries no tenant identity ({which}). "
+            "Email routing requires a verified email claim (email_verified=true)."
+        )
+    value = claims.get(claim, subject if claim == "sub" else None)
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise PermissionError(
+            f"Authenticated token carries no tenant identity ({claim!r}). "
             "Configure CLOVER_TENANT_CLAIM to a claim your IdP/platform actually sets."
         )
-    return str(value)
+    return value
 
 
 def _tenant_secret(entry: dict[str, Any], inline_key: str, env_key: str) -> str:
@@ -151,37 +210,45 @@ def _tenant_secret(entry: dict[str, Any], inline_key: str, env_key: str) -> str:
     blob — per-tenant credential isolation. The env reference wins when both are set.
     """
     env_name = entry.get(env_key)
-    if env_name:
-        val = os.getenv(str(env_name), "")
+    if env_key in entry:
+        if not isinstance(env_name, str) or not env_name.strip() or "\0" in env_name:
+            raise PermissionError(f"Invalid {env_key} reference")
+        val = os.getenv(env_name, "").strip()
         if not val:
-            raise PermissionError(
-                f"Tenant credential env var {env_name!r} (from {env_key!r}) is unset/empty."
-            )
-        return val
-    return str(entry.get(inline_key, ""))
+            raise PermissionError(f"Tenant credential from {env_key} is unset/empty.")
+    else:
+        val = entry.get(inline_key, "")
+    if (
+        not isinstance(val, str)
+        or not val.isascii()
+        or any(c.isspace() or not c.isprintable() for c in val)
+    ):
+        raise PermissionError(f"Invalid tenant {inline_key}")
+    return val
 
 
 def tenant_config(base: Config, tenants: dict[str, Any], key: str) -> Config:
     """Build a request-scoped single-merchant Config from the tenant entry."""
     entry = tenants.get(key)
-    if not isinstance(entry, dict) or not entry.get("merchant_id"):
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("merchant_id"), str)
+        or not entry["merchant_id"]
+    ):
         raise PermissionError(
-            f"No Clover merchant provisioned for {key!r}. Add it to CLOVER_TENANTS_JSON."
+            "No Clover merchant provisioned for this identity. Check CLOVER_TENANTS_JSON."
         )
     auth_mode = entry.get("auth_mode", "token")
     if auth_mode not in ("token", "oauth_refresh"):
-        raise PermissionError(
-            f"Tenant {key!r} has invalid auth_mode {auth_mode!r}; expected 'token' or "
-            "'oauth_refresh'."
-        )
+        raise PermissionError("Invalid tenant auth_mode. Expected 'token' or 'oauth_refresh'.")
     sandbox = entry.get("sandbox", base.sandbox)
     if not isinstance(sandbox, bool):
-        raise PermissionError(f"Tenant {key!r} sandbox must be a JSON boolean.")
+        raise PermissionError("Tenant sandbox must be a JSON boolean.")
     access_token = _tenant_secret(entry, "access_token", "access_token_env")
     refresh_token = _tenant_secret(entry, "refresh_token", "refresh_token_env")
     oauth_client_id = str(entry.get("oauth_client_id", base.oauth_client_id) or "")
     if auth_mode == "token" and not access_token:
-        raise PermissionError(f"Tenant {key!r} requires access_token in token auth mode.")
+        raise PermissionError("Tenant requires access_token in token auth mode.")
     missing_oauth = [
         name
         for name, value in (("refresh_token", refresh_token), ("oauth_client_id", oauth_client_id))
@@ -189,7 +256,7 @@ def tenant_config(base: Config, tenants: dict[str, Any], key: str) -> Config:
     ]
     if auth_mode == "oauth_refresh" and missing_oauth:
         raise PermissionError(
-            f"Tenant {key!r} oauth_refresh configuration is missing: {', '.join(missing_oauth)}."
+            f"Tenant oauth_refresh configuration is missing: {', '.join(missing_oauth)}."
         )
 
     # Isolate each tenant's token store so oauth_refresh rotation can't clobber or
@@ -225,8 +292,10 @@ def tenant_config(base: Config, tenants: dict[str, Any], key: str) -> Config:
             token_store=token_store,
             multi_merchant=False,  # the per-tenant config is single-merchant
         )
-    except ValueError as exc:
-        raise PermissionError(f"Tenant {key!r} configuration is invalid: {exc}") from exc
+    except ValueError:
+        raise PermissionError(
+            "Tenant configuration is invalid. Check merchant ID and region."
+        ) from None
 
 
 # HTTP headers a gateway commonly forwards the authenticated identity in. Used
@@ -266,6 +335,21 @@ def _request_token() -> Any:
     return get_access_token()
 
 
+def request_can_write(config: Config) -> bool:
+    """Evaluate per call. A cached merchant client can serve readers and writers."""
+    if config.transport != "http":
+        return True
+    token = _request_token()
+    scopes = getattr(token, "scopes", None)
+    expires_at = getattr(token, "expires_at", None)
+    return (
+        isinstance(scopes, list)
+        and config.auth_write_scope in scopes
+        and type(expires_at) is int
+        and expires_at > time.time()
+    )
+
+
 def _request_headers() -> dict[str, str]:
     from fastmcp.server.dependencies import get_http_headers
 
@@ -295,7 +379,7 @@ def request_tenant_key(config: Config) -> str:
             )
         headers = _request_headers()
         value = headers.get(config.tenant_header) or headers.get(config.tenant_header.lower())
-        if not value:
+        if not value or value.strip() != value or "," in value:
             raise PermissionError(
                 f"Request has no {config.tenant_header!r} header to identify the tenant."
             )
@@ -337,7 +421,7 @@ def auth_context(config: Config, tenants: dict[str, Any]) -> dict[str, Any]:
         "tenant_count": len(tenants),
         "http_header_names": sorted(headers),
         "identity_headers": identity_headers,
-        "tenant_key_source": config.tenant_header or config.tenant_claim or "email→subject",
+        "tenant_key_source": config.tenant_header or config.tenant_claim or "sub",
         "resolved_tenant_key": key,
         "tenant_provisioned": bool(key and key in tenants),
     }
@@ -349,13 +433,18 @@ def auth_context(config: Config, tenants: dict[str, Any]) -> dict[str, Any]:
         out["spoofing_check"] = (
             f"Header routing on {config.tenant_header!r}. From an EXTERNAL client, connect "
             f"and send a forged '{config.tenant_header}: spoof@test.invalid' header, then call "
-            "whoami. If resolved_tenant_key comes back as 'spoof@test.invalid', the gateway is "
+            "whoami. If the value in identity_headers comes back as 'spoof@test.invalid', the gateway is "
             "NOT stripping the header — do NOT set CLOVER_TRUST_IDENTITY_HEADER. See docs/SECURITY.md."
         )
 
+    if config.transport == "http":
+        out["write_scope"] = config.auth_write_scope
+        out["write_scope_granted"] = request_can_write(config)
+    out["read_only"] = config.read_only
+    out["require_elicitation"] = config.require_elicitation
     if token is not None:
         claims = getattr(token, "claims", None) or {}
-        out["subject"] = getattr(token, "subject", None)
+        out["subject"] = claims.get("sub", getattr(token, "subject", None))
         out["claim_keys"] = sorted(claims.keys())
         out["scopes"] = list(getattr(token, "scopes", None) or [])
 

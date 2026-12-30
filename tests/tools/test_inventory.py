@@ -397,7 +397,7 @@ async def test_set_item_price_happy_path(client: CloverClient, mock_http: respx.
         return_value=httpx.Response(200, json=ITEM_RAW_PRICE_UPDATED)
     )
     result = await set_item_price_cents(
-        client, "ITEM1", new_price_cents=650, expected_current_price_cents=500
+        client, "ITEM1", new_price_cents=650, expected_current_price_cents=500, confirm=True
     )
     assert result["ok"] is True
     assert "item" in result
@@ -431,7 +431,7 @@ async def test_set_item_price_optimistic_lock_mismatch(
     # Current price is 500 but caller expects 400 → refuse
     mock_http.get(f"{ITEMS_PATH}/ITEM1").mock(return_value=httpx.Response(200, json=ITEM_RAW_PRICE))
     result = await set_item_price_cents(
-        client, "ITEM1", new_price_cents=650, expected_current_price_cents=400
+        client, "ITEM1", new_price_cents=650, expected_current_price_cents=400, confirm=True
     )
     assert result["ok"] is False
     assert result["reason"] == "optimistic_lock_mismatch"
@@ -444,7 +444,7 @@ async def test_set_item_price_optimistic_lock_mismatch(
 async def test_set_item_price_bounds_too_low(client: CloverClient, mock_http: respx.Router) -> None:
     # Negative price refused before any network call
     result = await set_item_price_cents(
-        client, "ITEM1", new_price_cents=-1, expected_current_price_cents=500
+        client, "ITEM1", new_price_cents=-1, expected_current_price_cents=500, confirm=True
     )
     assert result["ok"] is False
     assert result["reason"] == "bounds_violation"
@@ -457,7 +457,7 @@ async def test_set_item_price_bounds_too_high(
 ) -> None:
     # Over $1M refused before any network call
     result = await set_item_price_cents(
-        client, "ITEM1", new_price_cents=100_000_001, expected_current_price_cents=500
+        client, "ITEM1", new_price_cents=100_000_001, expected_current_price_cents=500, confirm=True
     )
     assert result["ok"] is False
     assert result["reason"] == "bounds_violation"
@@ -472,7 +472,7 @@ async def test_set_item_price_bounds_at_max(client: CloverClient, mock_http: res
         return_value=httpx.Response(200, json={**ITEM_RAW_PRICE, "price": 100_000_000})
     )
     result = await set_item_price_cents(
-        client, "ITEM1", new_price_cents=100_000_000, expected_current_price_cents=500
+        client, "ITEM1", new_price_cents=100_000_000, expected_current_price_cents=500, confirm=True
     )
     assert result["ok"] is True
 
@@ -485,7 +485,7 @@ async def test_set_item_price_api_error(client: CloverClient, mock_http: respx.R
     )
     with pytest.raises(CloverAPIError) as exc_info:
         await set_item_price_cents(
-            client, "ITEM1", new_price_cents=650, expected_current_price_cents=500
+            client, "ITEM1", new_price_cents=650, expected_current_price_cents=500, confirm=True
         )
     assert exc_info.value.status_code == 404
 
@@ -499,7 +499,7 @@ async def test_set_item_price_put_error(client: CloverClient, mock_http: respx.R
     )
     with pytest.raises(CloverAPIError) as exc_info:
         await set_item_price_cents(
-            client, "ITEM1", new_price_cents=650, expected_current_price_cents=500
+            client, "ITEM1", new_price_cents=650, expected_current_price_cents=500, confirm=True
         )
     assert exc_info.value.status_code == 400
 
@@ -528,7 +528,7 @@ async def test_set_item_stock_happy_path(client: CloverClient, mock_http: respx.
         return_value=httpx.Response(200, json=ITEM_RAW_WITH_STOCK)
     )
     result = await set_item_stock_quantity(
-        client, "ITEM1", new_quantity=25, expected_current_quantity=10
+        client, "ITEM1", new_quantity=25, expected_current_quantity=10, confirm=True
     )
     assert result["ok"] is True
     assert result["item"]["id"] == "ITEM1"
@@ -565,7 +565,7 @@ async def test_set_item_stock_optimistic_lock_mismatch(
         return_value=httpx.Response(200, json=STOCK_RAW)
     )
     result = await set_item_stock_quantity(
-        client, "ITEM1", new_quantity=25, expected_current_quantity=5
+        client, "ITEM1", new_quantity=25, expected_current_quantity=5, confirm=True
     )
     assert result["ok"] is False
     assert result["reason"] == "optimistic_lock_mismatch"
@@ -579,7 +579,7 @@ async def test_set_item_stock_bounds_negative(
     client: CloverClient, mock_http: respx.Router
 ) -> None:
     result = await set_item_stock_quantity(
-        client, "ITEM1", new_quantity=-1, expected_current_quantity=10
+        client, "ITEM1", new_quantity=-1, expected_current_quantity=10, confirm=True
     )
     assert result["ok"] is False
     assert result["reason"] == "bounds_violation"
@@ -591,7 +591,7 @@ async def test_set_item_stock_bounds_too_high(
     client: CloverClient, mock_http: respx.Router
 ) -> None:
     result = await set_item_stock_quantity(
-        client, "ITEM1", new_quantity=1_000_001, expected_current_quantity=10
+        client, "ITEM1", new_quantity=1_000_001, expected_current_quantity=10, confirm=True
     )
     assert result["ok"] is False
     assert result["reason"] == "bounds_violation"
@@ -613,7 +613,7 @@ async def test_set_item_stock_bounds_zero_allowed(
         return_value=httpx.Response(200, json={**ITEM_RAW_PRICE, "itemStock": {"quantity": 0}})
     )
     result = await set_item_stock_quantity(
-        client, "ITEM1", new_quantity=0, expected_current_quantity=10
+        client, "ITEM1", new_quantity=0, expected_current_quantity=10, confirm=True
     )
     assert result["ok"] is True
     assert result["item"]["stock_quantity"] == 0
@@ -629,7 +629,7 @@ async def test_set_item_stock_api_error_on_get(
     )
     with pytest.raises(CloverAPIError) as exc_info:
         await set_item_stock_quantity(
-            client, "ITEM1", new_quantity=25, expected_current_quantity=10
+            client, "ITEM1", new_quantity=25, expected_current_quantity=10, confirm=True
         )
     assert exc_info.value.status_code == 404
 
@@ -647,7 +647,7 @@ async def test_set_item_stock_api_error_on_put(
     )
     with pytest.raises(CloverAPIError) as exc_info:
         await set_item_stock_quantity(
-            client, "ITEM1", new_quantity=25, expected_current_quantity=10
+            client, "ITEM1", new_quantity=25, expected_current_quantity=10, confirm=True
         )
     assert exc_info.value.status_code == 403
 

@@ -41,3 +41,19 @@ def test_404_unmapped_path_has_no_remedy_but_still_verbatim() -> None:
         raise_for_status(_resp(404, "/taxes/T1", "gone"), context="GET /taxes/T1")
     assert "—" not in exc.value.message  # no spurious hint for unmapped resources
     assert "gone" in exc.value.message
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 429, 500])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"message":"private-token", "pan":"private-card"}',
+        b'{"error":{"message":{"details":"private-details"}}}',
+        b"<html>private-data</html>",
+    ],
+)
+def test_untrusted_error_content_is_not_forwarded(status, body):
+    with pytest.raises(CloverAPIError) as exc:
+        raise_for_status(httpx.Response(status, content=body), context="GET /items/I")
+    assert "private" not in str(exc.value)
+    assert exc.value.status_code == status

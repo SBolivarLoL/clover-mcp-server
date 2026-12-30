@@ -25,8 +25,9 @@ def format_money(cents: int, currency: str) -> str:
     Does not default to USD — currency must be supplied (from merchant info).
     """
     symbol = _CURRENCY_SYMBOLS.get(currency.upper(), currency.upper() + " ")
-    dollars = cents / 100
-    return f"{symbol}{dollars:,.2f}"
+    units, fraction = divmod(abs(cents), 100)
+    sign = "-" if cents < 0 else ""
+    return f"{symbol}{sign}{units:,}.{fraction:02d}"
 
 
 def ms_to_utc_iso(ts_ms: int) -> str:
@@ -46,5 +47,5 @@ def ms_to_local_iso(ts_ms: int, tz_name: str) -> str:
     try:
         tz = zoneinfo.ZoneInfo(tz_name)
         return dt_utc.astimezone(tz).isoformat()
-    except (zoneinfo.ZoneInfoNotFoundError, KeyError):
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
         return dt_utc.isoformat()

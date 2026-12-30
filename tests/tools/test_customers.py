@@ -276,6 +276,7 @@ async def test_create_customer_happy_path(client: CloverClient, mock_http: respx
         last_name="Wonder",
         email="alice@example.com",
         phone="+15550009999",
+        confirm=True,
     )
 
     assert result["created"] is True
@@ -305,7 +306,7 @@ async def test_create_customer_no_email_no_phone_skips_dupe_check(
             },
         )
     )
-    result = await create_customer(client, first_name="Bob", last_name="Min")
+    result = await create_customer(client, first_name="Bob", last_name="Min", confirm=True)
 
     assert result["created"] is True
     assert result["customer"]["id"] == "CUST_MIN"
@@ -370,6 +371,7 @@ async def test_create_customer_duplicate_refused(
         first_name="Jane",
         last_name="Doe",
         email="jane@example.com",
+        confirm=True,
     )
 
     assert result["created"] is False
@@ -392,6 +394,7 @@ async def test_create_customer_duplicate_override(
         last_name="Wonder",
         email="alice@example.com",
         confirm_duplicate=True,
+        confirm=True,
     )
 
     assert result["created"] is True
@@ -406,7 +409,7 @@ async def test_create_customer_post_401(client: CloverClient, mock_http: respx.R
         return_value=httpx.Response(401, json={"message": "401 Unauthorized"})
     )
     with pytest.raises(CloverAPIError) as exc_info:
-        await create_customer(client, first_name="X", last_name="Y")
+        await create_customer(client, first_name="X", last_name="Y", confirm=True)
     assert exc_info.value.status_code == 401
     assert "token" in exc_info.value.message.lower()
 
@@ -418,7 +421,7 @@ async def test_create_customer_post_403(client: CloverClient, mock_http: respx.R
         return_value=httpx.Response(403, json={"message": "Forbidden"})
     )
     with pytest.raises(CloverAPIError) as exc_info:
-        await create_customer(client, first_name="X", last_name="Y")
+        await create_customer(client, first_name="X", last_name="Y", confirm=True)
     assert exc_info.value.status_code == 403
     assert "permission" in exc_info.value.message.lower()
 
@@ -444,6 +447,7 @@ async def test_create_customer_marketing_allowed_in_body(
         last_name="Wonder",
         marketing_allowed=True,
         confirm_duplicate=True,
+        confirm=True,
     )
 
     assert len(captured) == 1
@@ -465,8 +469,33 @@ async def test_create_customer_cards_never_returned(
         first_name="Alice",
         last_name="Wonder",
         confirm_duplicate=True,
+        confirm=True,
     )
 
     assert result["created"] is True
     assert "cards" not in result["customer"]
     assert "token" not in str(result)
+
+
+async def test_create_aborts_on_phone_match_after_email_miss(client, mock_http):
+    search = mock_http.get(CUSTOMERS_PATH).mock(
+        side_effect=[
+            httpx.Response(200, json={"elements": []}),
+            httpx.Response(200, json={"elements": [CUSTOMER_RAW]}),
+        ]
+    )
+    result = await create_customer(
+        client, "Jane", "Doe", email="new@example.org", phone="+15551234567", confirm=True
+    )
+    assert result["reason"] == "duplicate" and result["matched_by"] == "phone"
+    assert [call.request.url.params["filter"] for call in search.calls] == [
+        "emailAddress=new@example.org",
+        "phoneNumber=+15551234567",
+    ]
+    assert all(call.request.method == "GET" for call in mock_http.calls)
+
+
+async def test_override_duplicate_is_not_approval(client, mock_http):
+    result = await create_customer(client, "Jane", "Doe", confirm_duplicate=True)
+    assert result["reason"] == "confirmation_required"
+    assert not mock_http.calls

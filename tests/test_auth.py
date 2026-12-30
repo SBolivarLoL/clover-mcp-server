@@ -256,3 +256,98 @@ async def test_client_token_mode_does_not_refresh(
 
     assert exc.value.status_code == 401
     assert not refresh_route.called
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"access_token": "new"},
+        {"access_token": 7, "refresh_token": "r"},
+        {"access_token": "a", "refresh_token": None},
+        [],
+        "x",
+    ],
+)
+async def test_bad_rotation_does_not_destroy_stored_credentials(tmp_path, mock_http, bad):
+    path = tmp_path / "tokens.json"
+    prior = {"access_token": "acc_old", "refresh_token": "old"}
+    TokenStore(path).save(prior)
+    mock_http.post(_REFRESH_PATH).mock(return_value=httpx.Response(200, json=bad))
+    with pytest.raises(RuntimeError, match="valid OAuth token pair"):
+        await refresh_access_token(_oauth_config(path), "acc_old")
+    assert TokenStore(path).load() == prior
+
+
+async def test_cancelled_caller_finishes_rotation_and_restart_reuses_pair(tmp_path, mock_http):
+    import asyncio
+
+    path = tmp_path / "tokens.json"
+    cfg = _oauth_config(path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    rotated = {"access_token": "rotated", "refresh_token": "fresh"}
+
+    async def exchange(request):
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=rotated)
+
+    route = mock_http.post(_REFRESH_PATH).mock(side_effect=exchange)
+    task = asyncio.create_task(refresh_access_token(cfg, "acc_old"))
+    await asyncio.wait_for(started.wait(), 3)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert TokenStore(path).load() == rotated
+    assert await refresh_access_token(cfg, "acc_old") == "rotated"
+    assert route.call_count == 1
+    async with CloverClient(cfg) as restarted:
+        assert restarted._access_token == "rotated"
+
+
+async def test_two_tenants_do_not_wait_on_one_global_refresh_lock(tmp_path, mock_http):
+    import asyncio
+
+    entered = asyncio.Barrier(2)
+
+    async def exchange(request):
+        await asyncio.wait_for(entered.wait(), 3)
+        owner = json.loads(request.content)["refresh_token"]
+        return httpx.Response(
+            200, json={"access_token": "access-" + owner, "refresh_token": "rotated-" + owner}
+        )
+
+    mock_http.post(_REFRESH_PATH).mock(side_effect=exchange)
+    configs = [_oauth_config(tmp_path / name) for name in ("a.json", "b.json")]
+    for index, cfg in enumerate(configs):
+        TokenStore(cfg.token_store).save({"access_token": "old", "refresh_token": str(index)})
+    assert await asyncio.gather(*(refresh_access_token(c, "old") for c in configs)) == [
+        "access-0",
+        "access-1",
+    ]
+    assert [TokenStore(c.token_store).load()["refresh_token"] for c in configs] == [
+        "rotated-0",
+        "rotated-1",
+    ]
+
+
+async def test_write_401_can_rotate_but_must_not_replay(tmp_path, mock_http):
+    cfg = _oauth_config(tmp_path / "tokens.json")
+    write = mock_http.post(f"{_MERCHANT_PATH}/orders").mock(return_value=httpx.Response(401))
+    mock_http.post(_REFRESH_PATH).mock(
+        return_value=httpx.Response(200, json={"access_token": "new", "refresh_token": "next"})
+    )
+    async with CloverClient(cfg) as client:
+        with pytest.raises(CloverAPIError, match="not replayed"):
+            await client.post("/orders", json={})
+        assert write.call_count == 1 and client._access_token == "new"
+
+
+def test_unreadable_store_never_silently_falls_back_to_seed(tmp_path):
+    path = tmp_path / "tokens.json"
+    for invalid in ('{"access_token":"test-secret"', "[]", "{}", '{"refresh_token":null}'):
+        path.write_text(invalid)
+        with pytest.raises(RuntimeError, match="token store") as exc:
+            TokenStore(path).load()
+        assert "test-secret" not in str(exc.value)

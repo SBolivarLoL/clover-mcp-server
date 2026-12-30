@@ -8,6 +8,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from clover_mcp.validation import validate_id
+
 _REGION_PROD: dict[str, str] = {
     "na": "https://api.clover.com",
     "eu": "https://api.eu.clover.com",
@@ -34,14 +36,14 @@ def resolve_base_url(region: str, sandbox: bool) -> str:
 @dataclass(frozen=True)
 class Config:
     merchant_id: str
-    access_token: str
+    access_token: str = field(repr=False)
     region: str
     sandbox: bool
     auth_mode: str  # "token" | "oauth_refresh"
     # OAuth refresh fields (required only in oauth_refresh mode)
-    refresh_token: str
+    refresh_token: str = field(repr=False)
     oauth_client_id: str
-    oauth_client_secret: str
+    oauth_client_secret: str = field(repr=False)
     token_store: Path
     # ── v2: remote/hosted transport + multi-merchant (all opt-in; defaults keep
     # the local stdio single-merchant behaviour unchanged) ──────────────────────
@@ -50,18 +52,20 @@ class Config:
     http_port: int = 8000
     http_path: str = "/mcp"
     multi_merchant: bool = False
+    # Explicit opt-in when an upstream platform exclusively owns HTTP authentication.
+    managed_auth: bool = False
     # Layer-1 OAuth (MCP authorization). We are a *resource server only* — these
     # point at an external Authorization Server / IdP. Required in http mode.
     auth_issuer: str = ""
     auth_jwks_uri: str = ""
     auth_audience: str = ""
     auth_scopes: tuple[str, ...] = ()
+    auth_write_scope: str = "clover:write"
     public_url: str = ""  # this server's externally-reachable https URL (the OAuth resource)
     # Which validated-token claim carries the Clover merchant id (multi-merchant).
     merchant_claim: str = "clover_merchant_id"
     merchant_store: Path = Path("~/.config/clover-mcp/merchants.json")
-    # Multi-tenant: the token claim whose value keys the tenant map. Empty → fall
-    # back to the `email` claim, then the subject (right for a custom IdP).
+    # Use the issuer's stable subject unless another claim is explicitly selected.
     tenant_claim: str = ""
     # Multi-tenant on a gateway platform (e.g. Horizon authenticates at the edge
     # and forwards an identity HTTP header, not a token). If set, the tenant key is
@@ -74,8 +78,10 @@ class Config:
     trust_identity_header: bool = False
     # Global kill switch: when true every write tool is refused before any HTTP
     # call. For cautious merchants, demos, and incident response. Enforced at the
-    # single choke point in client._send (is_write=True).
+    # tool boundary and again in client._send.
     read_only: bool = False
+    # Interactive confirmation cannot be replaced by a tool argument in this mode.
+    require_elicitation: bool = True
     # Write-velocity guard: at most `write_limit_count` write-tool calls per
     # `write_limit_window_s` seconds, per tenant. Stops an agent-gone-wrong from
     # doing 30 price changes in a minute. 0 disables the guard. Enforced at the
@@ -85,11 +91,20 @@ class Config:
     base_url: str = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.merchant_id:
+            validate_id(self.merchant_id, "CLOVER_MERCHANT_ID")
         object.__setattr__(self, "base_url", resolve_base_url(self.region, self.sandbox))
 
     @property
     def merchant_base(self) -> str:
         return f"{self.base_url}/v3/merchants/{self.merchant_id}"
+
+
+def token_store_path(*, sandbox: bool) -> Path:
+    """Keep sandbox and production credentials separate unless explicitly configured."""
+    default = "sandbox-tokens.json" if sandbox else "tokens.json"
+    value = os.getenv("CLOVER_TOKEN_STORE", "").strip()
+    return Path(value or f"~/.config/clover-mcp/{default}").expanduser()
 
 
 def load_config() -> Config:
@@ -110,7 +125,12 @@ def load_config() -> Config:
         return os.getenv(name, default).strip()
 
     def truthy(name: str, default: str = "false") -> bool:
-        return optional(name, default).lower() in ("1", "true", "yes")
+        value = optional(name, default).lower()
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value not in ("0", "false", "no", "off"):
+            errors.append(f"  • {name} must be a boolean (true or false)")
+        return False
 
     def integer(name: str, default: int, *, minimum: int, maximum: int | None = None) -> int:
         raw = optional(name, str(default)) or str(default)
@@ -133,12 +153,36 @@ def load_config() -> Config:
 
     transport = optional("CLOVER_TRANSPORT", "stdio").lower()
     multi_merchant = truthy("CLOVER_MULTI_MERCHANT")
+    managed_auth = truthy("CLOVER_MANAGED_AUTH")
+    if managed_auth and transport == "http":
+        errors.append("  • CLOVER_MANAGED_AUTH cannot be combined with CLOVER_TRANSPORT=http")
+    http_path = optional("CLOVER_HTTP_PATH", "/mcp")
+    if (
+        not http_path.startswith("/")
+        or any(part in ("", ".", "..") for part in http_path[1:].split("/"))
+        or any(not (ch.isascii() and (ch.isalnum() or ch in "/_.-~")) for ch in http_path)
+    ):
+        errors.append("  • CLOVER_HTTP_PATH must be an absolute endpoint path such as /mcp")
     tenant_header = optional("CLOVER_TENANT_HEADER")
     trust_identity_header = truthy("CLOVER_TRUST_IDENTITY_HEADER")
+    read_only = truthy("CLOVER_READ_ONLY")
+    require_elicitation = truthy("CLOVER_REQUIRE_ELICITATION", "true")
+    write_scope = optional("CLOVER_AUTH_WRITE_SCOPE", "clover:write")
+    if (
+        not write_scope
+        or not write_scope.isascii()
+        or not write_scope.isprintable()
+        or any(ch in write_scope for ch in (" ", '"', "\\", ","))
+    ):
+        errors.append("  • CLOVER_AUTH_WRITE_SCOPE must be a single, nonempty scope")
     http_port = integer("CLOVER_HTTP_PORT", 8000, minimum=1, maximum=65535)
     write_limit_count = integer("CLOVER_WRITE_LIMIT_COUNT", 10, minimum=0)
     write_limit_window_s = integer("CLOVER_WRITE_LIMIT_WINDOW_S", 300, minimum=1)
 
+    if tenant_header.lower() in {"authorization", "proxy-authorization", "cookie", "x-api-key"}:
+        errors.append("  • CLOVER_TENANT_HEADER must not be a credential header")
+    if tenant_header and optional("CLOVER_TENANT_CLAIM"):
+        errors.append("  • Choose only one of CLOVER_TENANT_HEADER and CLOVER_TENANT_CLAIM")
     if transport not in ("stdio", "http"):
         errors.append(f"  • CLOVER_TRANSPORT must be 'stdio' or 'http', got {transport!r}")
 
@@ -160,6 +204,11 @@ def load_config() -> Config:
     merchant_id = (
         optional("CLOVER_MERCHANT_ID") if multi_merchant else require("CLOVER_MERCHANT_ID")
     )
+    if merchant_id:
+        try:
+            validate_id(merchant_id, "CLOVER_MERCHANT_ID")
+        except ValueError as exc:
+            errors.append(f"  • {exc}")
     access_token = optional("CLOVER_ACCESS_TOKEN")
     region = optional("CLOVER_REGION", "na")
     sandbox = truthy("CLOVER_SANDBOX")
@@ -171,9 +220,12 @@ def load_config() -> Config:
     refresh_token = optional("CLOVER_REFRESH_TOKEN")
     oauth_client_id = optional("CLOVER_OAUTH_CLIENT_ID")
     oauth_client_secret = optional("CLOVER_OAUTH_CLIENT_SECRET")
-    token_store = Path(
-        optional("CLOVER_TOKEN_STORE", "~/.config/clover-mcp/tokens.json")
-    ).expanduser()
+    token_store = token_store_path(sandbox=sandbox)
+    for credential, value in (("ACCESS_TOKEN", access_token), ("REFRESH_TOKEN", refresh_token)):
+        if value and (
+            not value.isascii() or not value.isprintable() or any(c.isspace() for c in value)
+        ):
+            errors.append(f"  • CLOVER_{credential} must contain a single token")
 
     if multi_merchant:
         # Per-merchant Clover creds live in the merchant store, keyed by the id
@@ -234,19 +286,22 @@ def load_config() -> Config:
         transport=transport,
         http_host=optional("CLOVER_HTTP_HOST", "127.0.0.1"),
         http_port=http_port,
-        http_path=optional("CLOVER_HTTP_PATH", "/mcp"),
+        http_path=http_path,
+        managed_auth=managed_auth,
         multi_merchant=multi_merchant,
         auth_issuer=optional("CLOVER_AUTH_ISSUER"),
         auth_jwks_uri=optional("CLOVER_AUTH_JWKS_URI"),
         auth_audience=optional("CLOVER_AUTH_AUDIENCE"),
         auth_scopes=tuple(scopes_raw),
+        auth_write_scope=write_scope,
         public_url=optional("CLOVER_PUBLIC_URL"),
         merchant_claim=optional("CLOVER_MERCHANT_CLAIM", "clover_merchant_id"),
         merchant_store=merchant_store,
         tenant_claim=optional("CLOVER_TENANT_CLAIM"),
         tenant_header=tenant_header,
         trust_identity_header=trust_identity_header,
-        read_only=truthy("CLOVER_READ_ONLY"),
+        read_only=read_only,
+        require_elicitation=require_elicitation,
         write_limit_count=write_limit_count,
         write_limit_window_s=write_limit_window_s,
     )

@@ -18,16 +18,17 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from clover_mcp.client import CloverClient
+from clover_mcp.client import CloverClient, gather_reads
 from clover_mcp.tools.customers import get_customer
 from clover_mcp.tools.inventory import list_categories, list_items, list_low_stock_items
-from clover_mcp.tools.reporting import get_sales_summary, get_top_items, list_refunds
+from clover_mcp.tools.reporting import get_sales_summary, get_top_items
 
 if TYPE_CHECKING:
     from fastmcp import Context
 
 # Keep prompts bounded — never feed an unbounded catalog/customer list to the model.
 _MAX_ROWS = 40
+_MAX_DATA_CHARS = 32_000
 
 
 def _trim(rows: list[Any]) -> list[Any]:
@@ -65,7 +66,18 @@ async def _narrate(
     Falls back gracefully: if the client doesn't support sampling (or it errors),
     return the data with a note rather than failing the tool.
     """
-    user = f"{instruction}\n\n<merchant_data>\n{json.dumps(data, default=str)}\n</merchant_data>"
+    # JSON string escaping keeps the closing tag inside a customer-supplied
+    # name from terminating the data block. Decoding the JSON restores the text.
+    encoded = (
+        json.dumps(data, separators=(",", ":")).replace("<", r"\u003c").replace(">", r"\u003e")
+    )
+    if len(encoded) > _MAX_DATA_CHARS:
+        return {
+            "data": data,
+            "is_ai_generated": False,
+            "note": "Data exceeds the sampling limit. Narrow the request before sampling.",
+        }
+    user = f"{instruction}\n\n<merchant_data>\n{encoded}\n</merchant_data>"
     try:
         result = await ctx.sample(
             user, system_prompt=system + _INJECTION_GUARD, max_tokens=max_tokens
@@ -91,8 +103,10 @@ async def summarize_sales(
     date_to: str | None = None,
 ) -> dict[str, Any]:
     """Plain-language sales briefing for a date window (suggestion, read-only)."""
-    summary = await get_sales_summary(client, date_from=date_from, date_to=date_to)
-    top = await get_top_items(client, date_from=date_from, date_to=date_to, top_n=10)
+    summary, top = await gather_reads(
+        get_sales_summary(client, date_from=date_from, date_to=date_to),
+        get_top_items(client, date_from=date_from, date_to=date_to, top_n=10),
+    )
     data = {"sales_summary": summary, "top_items": top}
     return await _narrate(
         ctx,
@@ -115,8 +129,8 @@ async def suggest_item_categories(
 
     Suggestion only — applying a category is a separate, confirmed write.
     """
+    items_page = await list_items(client, limit=limit, expand_categories=True)
     cats = await list_categories(client)
-    items_page = await list_items(client, limit=limit)
     items = items_page.get("items", items_page.get("elements", []))
     uncategorized = [
         {"id": it.get("id"), "name": it.get("name")} for it in items if not it.get("categories")
@@ -175,9 +189,11 @@ async def detect_sales_anomalies(
     date_to: str | None = None,
 ) -> dict[str, Any]:
     """Flag unusual refund / discount / sales patterns in a window (read-only)."""
-    summary = await get_sales_summary(client, date_from=date_from, date_to=date_to)
-    refunds = await list_refunds(client, date_from=date_from, date_to=date_to, limit=50)
-    data = {"sales_summary": summary, "refunds": _trim(refunds), "refund_count": len(refunds)}
+    summary = await get_sales_summary(
+        client, date_from=date_from, date_to=date_to, refund_sample_limit=_MAX_ROWS
+    )
+    refunds = summary.pop("refund_sample")
+    data = {"sales_summary": summary, "refunds": refunds, "refund_count": summary["refund_count"]}
     return await _narrate(
         ctx,
         system=(
@@ -198,8 +214,12 @@ async def draft_customer_message(
     intent: str,
 ) -> dict[str, Any]:
     """Draft a customer message (promo / win-back / thank-you) — a draft, never sent."""
-    customer = await get_customer(client, customer_id, include=["orders"])
-    data = {"customer": customer, "intent": intent}
+    customer = await get_customer(client, customer_id, include_contacts=False)
+    # Drafting needs no addresses, phone, email, order notes or payment history.
+    data = {
+        "customer": {k: customer[k] for k in ("firstName", "marketingAllowed") if k in customer},
+        "intent": intent,
+    }
     return await _narrate(
         ctx,
         system=(

@@ -235,7 +235,7 @@ async def test_get_sales_by_hour_uses_local_day_not_utc_day(
 async def test_get_sales_by_hour_defaults_to_today(
     client: CloverClient, mock_http: respx.Router
 ) -> None:
-    """No date arg → defaults to today (UTC) without error."""
+    """No date arg → defaults to the merchant’s local day without error."""
     mock_http.get(_p("")).mock(return_value=httpx.Response(200, json=MERCHANT_PAYLOAD))
     mock_http.get(_p("/payments")).mock(return_value=httpx.Response(200, json={"elements": []}))
 
@@ -256,7 +256,13 @@ async def test_reports_release_earlier_payments(
     class Payment(dict):
         pass
 
+    original = client.iterate
+
     async def payments(path, **params):
+        if path == "/employees":
+            async for employee in original(path, **params):
+                yield employee
+            return
         assert path == "/payments"
         assert "result=SUCCESS" in params["filter"]
         first = Payment(PAYMENT_HOUR_10, employee={"id": "EMP1"}, tipAmount=30)

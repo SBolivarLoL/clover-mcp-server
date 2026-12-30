@@ -7,9 +7,10 @@ create_modifier_group, create_modifier, create_tag — require INVENTORY_W.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from clover_mcp.client import CloverClient
+from clover_mcp.client import CloverClient, page_elements
 from clover_mcp.confirm import confirm_write, confirmation_required
 from clover_mcp.errors import CloverAPIError
 from clover_mcp.shaping import (
@@ -24,6 +25,7 @@ from clover_mcp.shaping import (
     shape_tag,
     shape_tax,
 )
+from clover_mcp.validation import validate_id, validate_page
 
 if TYPE_CHECKING:
     from fastmcp import Context
@@ -36,6 +38,8 @@ async def list_items(
     limit: int = 100,
     offset: int = 0,
     fields: list[str] | None = None,
+    *,
+    expand_categories: bool = False,
 ) -> dict[str, Any]:
     """Return a page of inventory items.
 
@@ -48,8 +52,13 @@ async def list_items(
 
     Requires INVENTORY_R permission.
     """
+    validate_page(limit, offset)
+    if category_id is not None:
+        validate_id(category_id, "category_id")
     params: dict[str, Any] = {"limit": limit, "offset": offset}
 
+    if expand_categories:
+        params["expand"] = "categories"
     filters: list[str] = []
     if query:
         # Clover filter syntax: field=value  (name supports wildcard * suffix)
@@ -59,10 +68,10 @@ async def list_items(
         # Note: categories.id is NOT supported; use categoryId
         filters.append(f"categoryId={category_id}")
     if filters:
-        params["filter"] = ",".join(filters)
+        params["filter"] = filters
 
     body = await client.get("/items", **params)
-    elements: list[dict[str, Any]] = body.get("elements", [])
+    elements = page_elements(body)
     return {
         "items": project([shape_item(el) for el in elements], fields),
         "count": len(elements),
@@ -101,6 +110,7 @@ async def get_item(
 
     Requires INVENTORY_R permission.
     """
+    validate_id(item_id, "item_id")
     expand_parts = ["itemStock", "categories"]
     allowed_extras = set(_ITEM_INCLUDE_EXPAND)
     for field in include or []:
@@ -108,6 +118,9 @@ async def get_item(
             expand_parts.append(_ITEM_INCLUDE_EXPAND[field])
 
     raw = await client.get(f"/items/{item_id}", expand=",".join(expand_parts))
+
+    if "id" in raw and raw["id"] != item_id:
+        raise ValueError("Clover returned a different item than requested.")
 
     # The full category records (not just ids) are surfaced under a separate raw
     # key so shape_item can keep the base `categories` id list intact.
@@ -130,7 +143,7 @@ async def list_low_stock_items(
     Requires INVENTORY_R permission.
     """
     low: list[dict[str, Any]] = []
-    async for el in client.iterate("/items", limit=200, expand="itemStock"):
+    async for el in client.iterate("/items", limit=100, expand="itemStock"):
         shaped = shape_item(el)
         qty = shaped.get("stock_quantity")
         if qty is not None and qty <= threshold:
@@ -235,6 +248,7 @@ async def create_category(
     Validates a non-empty name, previews on dry_run, then asks for confirmation
     (MCP elicitation, or confirm=True) before POSTing. Requires INVENTORY_W.
     """
+    client.check_write_allowed("POST", "/categories", dry_run=dry_run)
     name = name.strip()
     if not name:
         raise ValueError("name must not be empty")
@@ -248,7 +262,7 @@ async def create_category(
             "would_post_body": body,
         }
 
-    approved, how = await confirm_write(ctx, f"Create category '{name}'?", confirm=confirm)
+    approved, how = await confirm_write(client, ctx, f"Create category {name!r}?", confirm=confirm)
     if not approved:
         return confirmation_required(how)
 
@@ -270,10 +284,11 @@ async def create_item(
     on dry_run, then asks for confirmation (MCP elicitation, or confirm=True)
     before POSTing. Requires INVENTORY_W.
     """
+    client.check_write_allowed("POST", "/items", dry_run=dry_run)
     name = name.strip()
     if not name:
         raise ValueError("name must not be empty")
-    if not (0 <= price_cents <= _PRICE_MAX):
+    if not (type(price_cents) is int and 0 <= price_cents <= _PRICE_MAX):
         return {
             "ok": False,
             "reason": "bounds_violation",
@@ -285,7 +300,7 @@ async def create_item(
         return {"ok": True, "dry_run": True, "would_post_path": "/items", "would_post_body": body}
 
     approved, how = await confirm_write(
-        ctx, f"Create item '{name}' priced at {price_cents} cents?", confirm=confirm
+        client, ctx, f"Create item {name!r} priced at {price_cents} cents?", confirm=confirm
     )
     if not approved:
         return confirmation_required(how)
@@ -300,6 +315,9 @@ async def set_item_price_cents(
     new_price_cents: int,
     expected_current_price_cents: int,
     dry_run: bool = False,
+    *,
+    ctx: Context | None = None,
+    confirm: bool = False,
 ) -> dict[str, Any]:
     """Modifies merchant data. Update an item's price (in cents).
 
@@ -320,8 +338,10 @@ async def set_item_price_cents(
 
     Requires INVENTORY_R + INVENTORY_W permissions.
     """
+    validate_id(item_id, "item_id")
+    client.check_write_allowed("PUT", f"/items/{item_id}", dry_run=dry_run)
     # Bounds check — refuse before any network call
-    if not (0 <= new_price_cents <= _PRICE_MAX):
+    if not (type(new_price_cents) is int and 0 <= new_price_cents <= _PRICE_MAX):
         return {
             "ok": False,
             "reason": "bounds_violation",
@@ -330,41 +350,62 @@ async def set_item_price_cents(
             ),
         }
 
-    # Pre-check GET — also retrieves name required by the PUT body
-    current_item = await get_item(client, item_id)
-    current_price: int = current_item.get("price", -1)
+    if not dry_run:
+        approved, how = await confirm_write(
+            client,
+            ctx,
+            f"Set item {item_id} price from {expected_current_price_cents} to {new_price_cents} cents?",
+            confirm=confirm,
+        )
+        if not approved:
+            return confirmation_required(how)
 
-    if current_price != expected_current_price_cents:
-        return {
-            "ok": False,
-            "reason": "optimistic_lock_mismatch",
-            "message": (
-                f"Price mismatch: expected {expected_current_price_cents} cents "
-                f"but current value is {current_price} cents. "
-                "Refresh item data before retrying."
-            ),
-            "expected": expected_current_price_cents,
-            "actual": current_price,
-        }
+    async with client.write_lock:
+        # Pre-check GET — also retrieves name required by the PUT body
+        current_item = await get_item(client, item_id)
+        current_price = current_item.get("price")
 
-    # Build PUT body — Clover requires name alongside price
-    item_name: str = current_item.get("name", "")
-    put_body: dict[str, Any] = {"name": item_name, "price": new_price_cents}
+        if (
+            type(expected_current_price_cents) is not int
+            or type(current_price) is not int
+            or current_price != expected_current_price_cents
+        ):
+            return {
+                "ok": False,
+                "reason": "optimistic_lock_mismatch",
+                "message": (
+                    f"Price mismatch: expected {expected_current_price_cents} cents "
+                    f"but current value is {current_price} cents. "
+                    "Refresh item data before retrying."
+                ),
+                "expected": expected_current_price_cents,
+                "actual": current_price,
+            }
 
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "would_put_path": f"/items/{item_id}",
-            "would_put_body": put_body,
-        }
+        # Build PUT body — Clover requires name alongside price
+        item_name = current_item.get("name")
+        if not isinstance(item_name, str) or not item_name.strip():
+            return {
+                "ok": False,
+                "reason": "missing_item_name",
+                "message": "Cannot safely preserve item name.",
+            }
+        put_body: dict[str, Any] = {"name": item_name, "price": new_price_cents}
 
-    raw = await client.put(f"/items/{item_id}", json=put_body)
-    # Clover may return the full updated item or an empty body on success.  The
-    # pre-check is the last complete snapshot we have, so preserve it while
-    # overlaying the field the successful PUT acknowledged.
-    shaped = {**current_item, "price": new_price_cents, **(shape_item(raw) if raw else {})}
-    return {"ok": True, "item": shaped}
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "would_put_path": f"/items/{item_id}",
+                "would_put_body": put_body,
+            }
+
+        raw = await client.put(f"/items/{item_id}", json=put_body)
+        # Clover may return the full updated item or an empty body on success.  The
+        # pre-check is the last complete snapshot we have, so preserve it while
+        # overlaying the field the successful PUT acknowledged.
+        shaped = {**current_item, "price": new_price_cents, **(shape_item(raw) if raw else {})}
+        return {"ok": True, "item": shaped}
 
 
 async def set_item_stock_quantity(
@@ -373,6 +414,9 @@ async def set_item_stock_quantity(
     new_quantity: int,
     expected_current_quantity: int,
     dry_run: bool = False,
+    *,
+    ctx: Context | None = None,
+    confirm: bool = False,
 ) -> dict[str, Any]:
     """Modifies merchant data. Set an item's stock quantity to an absolute value.
 
@@ -394,8 +438,10 @@ async def set_item_stock_quantity(
 
     Requires INVENTORY_R + INVENTORY_W permissions.
     """
+    validate_id(item_id, "item_id")
+    client.check_write_allowed("PUT", f"/item_stocks/{item_id}", dry_run=dry_run)
     # Bounds check — refuse before any network call
-    if not (0 <= new_quantity <= _STOCK_MAX):
+    if not (type(new_quantity) is int and 0 <= new_quantity <= _STOCK_MAX):
         return {
             "ok": False,
             "reason": "bounds_violation",
@@ -404,60 +450,87 @@ async def set_item_stock_quantity(
             ),
         }
 
-    # Pre-check GET from item_stocks endpoint
-    stock_raw = await client.get(f"/item_stocks/{item_id}")
-    # Clover commonly returns an integral quantity as a float (e.g. 20.0), but
-    # fractional stock is meaningful and must not be truncated for the lock.
-    current_quantity = stock_raw.get("quantity")
-    if (
-        isinstance(current_quantity, bool)
-        or not isinstance(current_quantity, (int, float))
-        or not math.isfinite(current_quantity)
-    ):
-        return {
-            "ok": False,
-            "reason": "optimistic_lock_mismatch",
-            "message": (
-                f"Stock mismatch: expected {expected_current_quantity} units "
-                f"but current value is {current_quantity!r}. "
-                "Refresh item data before retrying."
-            ),
-            "expected": expected_current_quantity,
-            "actual": current_quantity,
-        }
+    if not dry_run:
+        approved, how = await confirm_write(
+            client,
+            ctx,
+            f"Set item {item_id} stock from {expected_current_quantity} to {new_quantity} units (absolute)?",
+            confirm=confirm,
+        )
+        if not approved:
+            return confirmation_required(how)
 
-    if current_quantity != expected_current_quantity:
-        return {
-            "ok": False,
-            "reason": "optimistic_lock_mismatch",
-            "message": (
-                f"Stock mismatch: expected {expected_current_quantity} units "
-                f"but current value is {current_quantity}. "
-                "Refresh item data before retrying."
-            ),
-            "expected": expected_current_quantity,
-            "actual": current_quantity,
-        }
+    async with client.write_lock:
+        # Pre-check GET from item_stocks endpoint
+        stock_raw = await client.get(f"/item_stocks/{item_id}")
+        # Clover commonly returns an integral quantity as a float (e.g. 20.0), but
+        # fractional stock is meaningful and must not be truncated for the lock.
+        stock_item = stock_raw.get("item")
+        if isinstance(stock_item, dict) and stock_item.get("id") != item_id:
+            raise ValueError("Clover returned stock for a different item than requested.")
+        current_quantity = stock_raw.get("quantity")
+        if (
+            type(expected_current_quantity) is not int
+            or isinstance(current_quantity, bool)
+            or not isinstance(current_quantity, (int, float))
+            or (isinstance(current_quantity, float) and not math.isfinite(current_quantity))
+        ):
+            return {
+                "ok": False,
+                "reason": "optimistic_lock_mismatch",
+                "message": "Stock mismatch. Cannot verify the current quantity. Refresh before retrying.",
+                "expected": expected_current_quantity,
+                "actual": None,
+            }
 
-    put_body: dict[str, Any] = {"quantity": new_quantity}
+        if current_quantity != expected_current_quantity:
+            return {
+                "ok": False,
+                "reason": "optimistic_lock_mismatch",
+                "message": (
+                    f"Stock mismatch: expected {expected_current_quantity} units "
+                    f"but current value is {current_quantity}. "
+                    "Refresh item data before retrying."
+                ),
+                "expected": expected_current_quantity,
+                "actual": current_quantity,
+            }
 
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "would_put_path": f"/item_stocks/{item_id}",
-            "would_put_body": put_body,
-        }
+        put_body: dict[str, Any] = {"quantity": new_quantity}
 
-    raw = await client.put(f"/item_stocks/{item_id}", json=put_body)
-    # Shape via the item endpoint so we return a consistent item representation
-    # The item_stocks response does not include full item fields, so we re-fetch
-    updated_item = await get_item(client, item_id)
-    # Overlay the new stock quantity in case expand=itemStock isn't immediately
-    # reflected (sandbox may lag); raw contains the authoritative new quantity
-    new_qty_from_response = int(raw.get("quantity", new_quantity))
-    updated_item["stock_quantity"] = new_qty_from_response
-    return {"ok": True, "item": updated_item}
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "would_put_path": f"/item_stocks/{item_id}",
+                "would_put_body": put_body,
+            }
+
+        raw = await client.put(f"/item_stocks/{item_id}", json=put_body)
+        # The PUT has succeeded. A failed detail read must not invite a second write.
+        quantity = raw.get("quantity", new_quantity)
+        if (
+            not isinstance(quantity, (int, float))
+            or isinstance(quantity, bool)
+            or (isinstance(quantity, float) and not math.isfinite(quantity))
+        ):
+            return {
+                "ok": True,
+                "item": {"id": item_id},
+                "note": "Stock write accepted. Verify the quantity with get_item before any further write.",
+            }
+        try:
+            updated_item = await get_item(client, item_id)
+        except Exception:
+            return {
+                "ok": True,
+                "item": {"id": item_id, "stock_quantity": quantity},
+                "note": "Stock write accepted. Item details unavailable. Refresh with get_item.",
+            }
+        # Overlay the new stock quantity in case expand=itemStock isn't immediately
+        # reflected (sandbox may lag); raw contains the authoritative new quantity
+        updated_item["stock_quantity"] = quantity
+        return {"ok": True, "item": updated_item}
 
 
 _ITEM_NAME_MAX = 127
@@ -491,8 +564,8 @@ async def update_item_name(
     Previews on dry_run, then asks for confirmation (MCP elicitation, or
     confirm=True) before writing. Requires INVENTORY_R + INVENTORY_W.
     """
-    if not item_id or not item_id.strip():
-        raise ValueError("item_id must not be empty")
+    validate_id(item_id, "item_id")
+    client.check_write_allowed("POST", f"/items/{item_id}", dry_run=dry_run)
 
     stripped_name = new_name.strip()
     if not stripped_name:
@@ -508,44 +581,89 @@ async def update_item_name(
             "message": f"new_name exceeds {_ITEM_NAME_MAX} characters.",
         }
 
-    # Pre-check GET — optimistic lock on the current name
-    current_item = await get_item(client, item_id)
-    current_name: str = current_item.get("name", "")
+    if not dry_run:
+        approved, how = await confirm_write(
+            client,
+            ctx,
+            f"Rename item {item_id} from {expected_current_name!r} to {stripped_name!r}?",
+            confirm=confirm,
+        )
+        if not approved:
+            return confirmation_required(how)
 
-    if current_name != expected_current_name:
-        return {
-            "ok": False,
-            "reason": "optimistic_lock_mismatch",
-            "message": (
-                f"Name mismatch: expected {expected_current_name!r} but current "
-                f"value is {current_name!r}. Refresh item data before retrying."
-            ),
-            "expected": expected_current_name,
-            "actual": current_name,
-        }
+    async with client.write_lock:
+        # Pre-check GET — optimistic lock on the current name
+        current_item = await get_item(client, item_id)
+        current_name = current_item.get("name")
 
-    path = f"/items/{item_id}"
-    body = {"name": stripped_name}
+        if not isinstance(current_name, str) or current_name != expected_current_name:
+            return {
+                "ok": False,
+                "reason": "optimistic_lock_mismatch",
+                "message": (
+                    f"Name mismatch: expected {expected_current_name!r} but current "
+                    f"value is {current_name!r}. Refresh item data before retrying."
+                ),
+                "expected": expected_current_name,
+                "actual": current_name,
+            }
 
+        path = f"/items/{item_id}"
+        body = {"name": stripped_name}
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "would_post_path": path,
+                "would_post_body": body,
+            }
+
+        raw = await client.post(path, json=body)
+        # A successful partial update may have an empty response.  Keep the
+        # pre-check snapshot for unrelated fields and report the acknowledged name.
+        shaped = {**current_item, "name": stripped_name, **(shape_item(raw) if raw else {})}
+        return {"ok": True, "item": shaped}
+
+
+async def _create_unique_named(
+    client: CloverClient,
+    ctx: Context | None,
+    name: str,
+    dry_run: bool,
+    confirm: bool,
+    *,
+    path: str,
+    kind: str,
+    shape: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Check every page up to the client's safety limit, without expanding associations."""
+    client.check_write_allowed("POST", path, dry_run=dry_run)
+    name = name.strip()
+    if not name:
+        raise ValueError("name must not be empty")
+    body = {"name": name}
     if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "would_post_path": path,
-            "would_post_body": body,
-        }
+        return {"ok": True, "dry_run": True, "would_post_path": path, "would_post_body": body}
 
-    approved, how = await confirm_write(
-        ctx, f"Rename item {item_id} from {current_name!r} to {stripped_name!r}?", confirm=confirm
-    )
+    label = kind.replace("_", " ")
+    approved, how = await confirm_write(client, ctx, f"Create {label} {name!r}?", confirm=confirm)
     if not approved:
         return confirmation_required(how)
 
-    raw = await client.post(path, json=body)
-    # A successful partial update may have an empty response.  Keep the
-    # pre-check snapshot for unrelated fields and report the acknowledged name.
-    shaped = {**current_item, "name": stripped_name, **(shape_item(raw) if raw else {})}
-    return {"ok": True, "item": shaped}
+    normalized = name.casefold()
+    async with client.write_lock:
+        async for row in client.iterate(path):
+            existing = row.get("name")
+            if isinstance(existing, str) and existing.strip().casefold() == normalized:
+                return {
+                    "ok": False,
+                    "reason": "duplicate",
+                    "message": f"A {label} named {name!r} already exists.",
+                    f"existing_{kind}": shape(row),
+                }
+        raw = await client.post(path, json=body)
+    return {"ok": True, kind: shape(raw)}
 
 
 async def create_modifier_group(
@@ -562,43 +680,16 @@ async def create_modifier_group(
     dup-guard pattern. Previews on dry_run, then asks for confirmation (MCP
     elicitation, or confirm=True) before POSTing. Requires INVENTORY_W.
     """
-    name = name.strip()
-    if not name:
-        raise ValueError("name must not be empty")
-
-    body = {"name": name}
-    path = "/modifier_groups"
-
-    if dry_run:
-        return {"ok": True, "dry_run": True, "would_post_path": path, "would_post_body": body}
-
-    existing = await list_modifiers(client)
-    normalized = name.casefold()
-    match = next(
-        (
-            g
-            for g in existing.get("modifier_groups", [])
-            if g.get("name", "").strip().casefold() == normalized
-        ),
-        None,
+    return await _create_unique_named(
+        client,
+        ctx,
+        name,
+        dry_run,
+        confirm,
+        path="/modifier_groups",
+        kind="modifier_group",
+        shape=shape_modifier_group,
     )
-    if match is not None:
-        return {
-            "ok": False,
-            "reason": "duplicate",
-            "message": (
-                f"A modifier group named {name!r} already exists. "
-                "Choose a different name if this is not a duplicate."
-            ),
-            "existing_modifier_group": match,
-        }
-
-    approved, how = await confirm_write(ctx, f"Create modifier group '{name}'?", confirm=confirm)
-    if not approved:
-        return confirmation_required(how)
-
-    raw = await client.post(path, json=body)
-    return {"ok": True, "modifier_group": shape_modifier_group(raw)}
 
 
 _MODIFIER_PRICE_MAX = 100_000_000  # $1 000 000.00 in cents
@@ -621,14 +712,16 @@ async def create_modifier(
     confirmation (MCP elicitation, or confirm=True) before POSTing. Requires
     INVENTORY_W.
     """
-    if not modifier_group_id or not modifier_group_id.strip():
-        raise ValueError("modifier_group_id must not be empty")
+    validate_id(modifier_group_id, "modifier_group_id")
+    client.check_write_allowed(
+        "POST", f"/modifier_groups/{modifier_group_id}/modifiers", dry_run=dry_run
+    )
 
     name = name.strip()
     if not name:
         raise ValueError("name must not be empty")
 
-    if not (0 <= price_cents <= _MODIFIER_PRICE_MAX):
+    if not (type(price_cents) is int and 0 <= price_cents <= _MODIFIER_PRICE_MAX):
         return {
             "ok": False,
             "reason": "bounds_violation",
@@ -653,8 +746,9 @@ async def create_modifier(
         return {"ok": True, "dry_run": True, "would_post_path": path, "would_post_body": body}
 
     approved, how = await confirm_write(
+        client,
         ctx,
-        f"Create modifier '{name}' (price {price_cents} cents) in group {modifier_group_id}?",
+        f"Create modifier {name!r} (price {price_cents} cents) in group {modifier_group_id}?",
         confirm=confirm,
     )
     if not approved:
@@ -678,36 +772,13 @@ async def create_tag(
     dry_run, then asks for confirmation (MCP elicitation, or confirm=True)
     before POSTing. Requires INVENTORY_W.
     """
-    name = name.strip()
-    if not name:
-        raise ValueError("name must not be empty")
-
-    body = {"name": name}
-    path = "/tags"
-
-    if dry_run:
-        return {"ok": True, "dry_run": True, "would_post_path": path, "would_post_body": body}
-
-    existing = await list_tags(client)
-    normalized = name.casefold()
-    match = next(
-        (t for t in existing.get("tags", []) if t.get("name", "").strip().casefold() == normalized),
-        None,
+    return await _create_unique_named(
+        client,
+        ctx,
+        name,
+        dry_run,
+        confirm,
+        path="/tags",
+        kind="tag",
+        shape=shape_tag,
     )
-    if match is not None:
-        return {
-            "ok": False,
-            "reason": "duplicate",
-            "message": (
-                f"A tag named {name!r} already exists. "
-                "Choose a different name if this is not a duplicate."
-            ),
-            "existing_tag": match,
-        }
-
-    approved, how = await confirm_write(ctx, f"Create tag '{name}'?", confirm=confirm)
-    if not approved:
-        return confirmation_required(how)
-
-    raw = await client.post(path, json=body)
-    return {"ok": True, "tag": shape_tag(raw)}

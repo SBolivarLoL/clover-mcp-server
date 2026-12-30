@@ -8,13 +8,25 @@ windows lean.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
 
+def _scalar(value: Any) -> Any:
+    """Do not propagate an unreviewed object inside a permitted scalar field."""
+    if isinstance(value, (str, int)) or (isinstance(value, float) and math.isfinite(value)):
+        return value
+    return None
+
+
 def _pick(src: dict[str, Any], *keys: str) -> dict[str, Any]:
-    """Return a new dict with only the specified keys (missing keys are skipped)."""
-    return {k: src[k] for k in keys if k in src}
+    """Only scalar fields may be picked wholesale. Shape nested objects explicitly."""
+    return {k: _scalar(src[k]) for k in keys if k in src}
+
+
+def _strings(container: Any, key: str) -> list[str]:
+    return [item[key] for item in _elements_of(container) if isinstance(item.get(key), str)]
 
 
 def project(rows: list[dict[str, Any]], fields: list[str] | None) -> list[dict[str, Any]]:
@@ -68,12 +80,10 @@ def shape_item(raw: dict[str, Any]) -> dict[str, Any]:
     )
     # Flatten nested categories to just ids
     if "categories" in raw:
-        cats = raw["categories"]
-        elements = cats.get("elements", cats) if isinstance(cats, dict) else cats
-        out["categories"] = [c.get("id") for c in elements if isinstance(c, dict)]
+        out["categories"] = _strings(raw["categories"], "id")
     # Include stock quantity if expanded
     if "itemStock" in raw and isinstance(raw["itemStock"], dict):
-        out["stock_quantity"] = raw["itemStock"].get("quantity")
+        out["stock_quantity"] = _scalar(raw["itemStock"].get("quantity"))
     # Optional associations — present only when get_item(include=...) expanded them.
     # Each is a {elements:[...]} container (sandbox-verified 2026-07-05); element
     # shapes reuse the same shapers as the standalone list_* tools. `categories`
@@ -118,10 +128,10 @@ def shape_order(raw: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(order_type, (str, int, float, bool)) or order_type is None:
             out["orderType"] = order_type
     if "employee" in raw and isinstance(raw["employee"], dict):
-        out["employee_id"] = raw["employee"].get("id")
+        out["employee_id"] = _scalar(raw["employee"].get("id"))
     # Customer IDs only — never full customer records with card data
     if "customers" in raw:
-        out["customer_ids"] = [c.get("id") for c in _elements_of(raw["customers"])]
+        out["customer_ids"] = _strings(raw["customers"], "id")
     # Line items — lean projection
     if "lineItems" in raw:
         out["line_items"] = [_shape_line_item(li) for li in _elements_of(raw["lineItems"])]
@@ -135,7 +145,7 @@ def shape_order(raw: dict[str, Any]) -> dict[str, Any]:
         ]
     # Service charges total
     if "serviceCharge" in raw and isinstance(raw["serviceCharge"], dict):
-        out["service_charge"] = raw["serviceCharge"].get("amount")
+        out["service_charge"] = _scalar(raw["serviceCharge"].get("amount"))
     return out
 
 
@@ -154,7 +164,7 @@ def _shape_line_item(raw: dict[str, Any]) -> dict[str, Any]:
     )
     # Reference to the catalog item (sandbox-verified field: lineItem.item.id)
     if isinstance(raw.get("item"), dict):
-        out["item_id"] = raw["item"].get("id")
+        out["item_id"] = _scalar(raw["item"].get("id"))
     # Order detail sub-resources — present only when expanded / applied.
     if "modifications" in raw:
         out["modifications"] = [
@@ -174,7 +184,7 @@ def shape_order_type(raw: dict[str, Any]) -> dict[str, Any]:
 
 def shape_opening_hours(raw: dict[str, Any]) -> dict[str, Any]:
     """Project an opening-hours set. Day arrays (sunday…saturday) carry
-    {elements:[{start,end}]} time ranges; passed through as-is (not sensitive)."""
+    {elements:[{start,end}]} time ranges. Keep only their scalar boundaries."""
     out = _pick(raw, "id", "name")
     for day in (
         "sunday",
@@ -186,9 +196,7 @@ def shape_opening_hours(raw: dict[str, Any]) -> dict[str, Any]:
         "saturday",
     ):
         if day in raw:
-            val = raw[day]
-            elements = val.get("elements", val) if isinstance(val, dict) else val
-            out[day] = [_pick(e, "start", "end") for e in elements if isinstance(e, dict)]
+            out[day] = [_pick(e, "start", "end") for e in _elements_of(raw[day])]
     return out
 
 
@@ -196,9 +204,9 @@ def shape_cash_event(raw: dict[str, Any]) -> dict[str, Any]:
     """Project a cash-drawer event (paid in/out, no-sale, deposit)."""
     out = _pick(raw, "id", "type", "amount", "note", "timestamp", "cashEventType")
     if isinstance(raw.get("employee"), dict):
-        out["employee_id"] = raw["employee"].get("id")
+        out["employee_id"] = _scalar(raw["employee"].get("id"))
     if isinstance(raw.get("device"), dict):
-        out["device_id"] = raw["device"].get("id")
+        out["device_id"] = _scalar(raw["device"].get("id"))
     return out
 
 
@@ -206,9 +214,7 @@ def shape_attribute(raw: dict[str, Any]) -> dict[str, Any]:
     """Project an item attribute (variant axis, e.g. Size) with its options."""
     out = _pick(raw, "id", "name")
     if "options" in raw:
-        opts = raw["options"]
-        elements = opts.get("elements", opts) if isinstance(opts, dict) else opts
-        out["options"] = [_pick(o, "id", "name") for o in elements if isinstance(o, dict)]
+        out["options"] = [_pick(o, "id", "name") for o in _elements_of(raw["options"])]
     return out
 
 
@@ -232,11 +238,11 @@ def shape_payment(raw: dict[str, Any]) -> dict[str, Any]:
         "note",
     )
     if "tender" in raw and isinstance(raw["tender"], dict):
-        out["tender"] = raw["tender"].get("label") or raw["tender"].get("id")
+        out["tender"] = _scalar(raw["tender"].get("label")) or _scalar(raw["tender"].get("id"))
     if "employee" in raw and isinstance(raw["employee"], dict):
-        out["employee_id"] = raw["employee"].get("id")
+        out["employee_id"] = _scalar(raw["employee"].get("id"))
     if "order" in raw and isinstance(raw["order"], dict):
-        out["order_id"] = raw["order"].get("id")
+        out["order_id"] = _scalar(raw["order"].get("id"))
     # cardTransaction deliberately excluded — contains full PAN / entry mode
     return out
 
@@ -247,11 +253,11 @@ def shape_refund(raw: dict[str, Any]) -> dict[str, Any]:
     card/entry-mode detail."""
     out = _pick(raw, "id", "amount", "taxAmount", "createdTime")
     if isinstance(raw.get("orderRef"), dict):
-        out["order_id"] = raw["orderRef"].get("id")
+        out["order_id"] = _scalar(raw["orderRef"].get("id"))
     if isinstance(raw.get("payment"), dict):
-        out["payment_id"] = raw["payment"].get("id")
+        out["payment_id"] = _scalar(raw["payment"].get("id"))
     if isinstance(raw.get("employee"), dict):
-        out["employee_id"] = raw["employee"].get("id")
+        out["employee_id"] = _scalar(raw["employee"].get("id"))
     return out
 
 
@@ -265,11 +271,11 @@ def shape_credit(raw: dict[str, Any]) -> dict[str, Any]:
     shaper. Revisit this allowlist once a live credit exists to audit."""
     out = _pick(raw, "id", "amount", "createdTime")
     if isinstance(raw.get("tender"), dict):
-        out["tender"] = raw["tender"].get("label") or raw["tender"].get("id")
+        out["tender"] = _scalar(raw["tender"].get("label")) or _scalar(raw["tender"].get("id"))
     if isinstance(raw.get("customer"), dict):
-        out["customer_id"] = raw["customer"].get("id")
+        out["customer_id"] = _scalar(raw["customer"].get("id"))
     if isinstance(raw.get("employee"), dict):
-        out["employee_id"] = raw["employee"].get("id")
+        out["employee_id"] = _scalar(raw["employee"].get("id"))
     return out
 
 
@@ -297,13 +303,9 @@ def shape_customer(raw: dict[str, Any], include: list[str] | None = None) -> dic
     out = _pick(raw, "id", "firstName", "lastName", "marketingAllowed", "customerSince")
     # Flatten email / phone arrays
     if "emailAddresses" in raw:
-        elems = raw["emailAddresses"]
-        elements = elems.get("elements", elems) if isinstance(elems, dict) else elems
-        out["emails"] = [e.get("emailAddress") for e in elements if isinstance(e, dict)]
+        out["emails"] = _strings(raw["emailAddresses"], "emailAddress")
     if "phoneNumbers" in raw:
-        elems = raw["phoneNumbers"]
-        elements = elems.get("elements", elems) if isinstance(elems, dict) else elems
-        out["phones"] = [e.get("phoneNumber") for e in elements if isinstance(e, dict)]
+        out["phones"] = _strings(raw["phoneNumbers"], "phoneNumber")
     # Optional inclusions — cards never allowed
     allowed_includes = {"addresses", "orders"}
     for field in include or []:
@@ -347,8 +349,10 @@ def _shape_customer_collection(
 
 def shape_employee(raw: dict[str, Any]) -> dict[str, Any]:
     """Project an employee record — PIN fields are always excluded."""
-    return _pick(raw, "id", "name", "nickname", "email", "role", "isOwner", "customId")
-    # Deliberately excluded: pin, unhashedPin
+    out = _pick(raw, "id", "name", "nickname", "email", "role", "isOwner", "customId")
+    if isinstance(raw.get("role"), dict):
+        out["role"] = shape_role(raw["role"])
+    return out
 
 
 def shape_shift(raw: dict[str, Any]) -> dict[str, Any]:
@@ -363,8 +367,8 @@ def shape_shift(raw: dict[str, Any]) -> dict[str, Any]:
         "outTimestamp",
     )
     if "employee" in raw and isinstance(raw["employee"], dict):
-        out["employee_id"] = raw["employee"].get("id")
-        out["employee_name"] = raw["employee"].get("name")
+        out["employee_id"] = _scalar(raw["employee"].get("id"))
+        out["employee_name"] = _scalar(raw["employee"].get("name"))
     return out
 
 
@@ -375,11 +379,7 @@ def shape_category(raw: dict[str, Any]) -> dict[str, Any]:
 def shape_modifier_group(raw: dict[str, Any]) -> dict[str, Any]:
     out = _pick(raw, "id", "name", "showByDefault", "minRequired", "maxAllowed")
     if "modifiers" in raw:
-        mods = raw["modifiers"]
-        elements = mods.get("elements", mods) if isinstance(mods, dict) else mods
-        out["modifiers"] = [
-            _pick(m, "id", "name", "price") for m in elements if isinstance(m, dict)
-        ]
+        out["modifiers"] = [_pick(m, "id", "name", "price") for m in _elements_of(raw["modifiers"])]
     return out
 
 
@@ -387,7 +387,7 @@ def shape_modifier(raw: dict[str, Any]) -> dict[str, Any]:
     """Project a single modifier (POST /modifier_groups/{id}/modifiers response)."""
     out = _pick(raw, "id", "name", "price", "available")
     if isinstance(raw.get("modifierGroup"), dict):
-        out["modifier_group_id"] = raw["modifierGroup"].get("id")
+        out["modifier_group_id"] = _scalar(raw["modifierGroup"].get("id"))
     return out
 
 
@@ -420,9 +420,9 @@ def shape_order_discount(raw: dict[str, Any]) -> dict[str, Any]:
     reference (`discount:{id}`), absent for ad-hoc discounts."""
     out = _pick(raw, "id", "name", "percentage", "amount")
     if "discType" in raw:
-        out["disc_type"] = raw["discType"]
+        out["disc_type"] = _scalar(raw["discType"])
     if isinstance(raw.get("discount"), dict):
-        out["discount_ref"] = raw["discount"].get("id")
+        out["discount_ref"] = _scalar(raw["discount"].get("id"))
     return out
 
 

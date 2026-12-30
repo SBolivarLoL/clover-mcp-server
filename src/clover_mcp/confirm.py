@@ -5,9 +5,8 @@ mutating request. It asks the user to approve through the client's elicitation
 UI (`ctx.elicit`). This is the MCP-native guardrail for writes — preferred over
 relying only on `dry_run` and the client's own prompting.
 
-Fail-closed: if the client can't elicit (capability absent or it errors), the
-write proceeds ONLY when the caller passed `confirm=True` explicitly. With
-neither an accepted elicitation nor an explicit confirm, the write is refused.
+The operator can require elicitation even when a caller supplies confirm=True.
+Failure or refusal during a prompt never grants approval.
 """
 
 from __future__ import annotations
@@ -19,14 +18,17 @@ from fastmcp.server.elicitation import AcceptedElicitation
 if TYPE_CHECKING:
     from fastmcp import Context
 
+    from clover_mcp.client import CloverClient
 
-async def confirm_write(ctx: Context | None, message: str, *, confirm: bool) -> tuple[bool, str]:
+
+async def confirm_write(
+    client: CloverClient, ctx: Context | None, message: str, *, confirm: bool
+) -> tuple[bool, str]:
     """Return (approved, how). `how` is one of: explicit_confirm, elicited_accept,
     elicited_declined, elicitation_unsupported, no_context.
 
-    `confirm=True` is an explicit caller override and approves without prompting
-    (for clients that gate writes their own way or for non-interactive use)."""
-    if confirm:
+    A literal boolean override is for trusted clients with their own approval UI."""
+    if confirm is True and not client.require_elicitation:
         return True, "explicit_confirm"
     if ctx is None:
         return False, "no_context"
@@ -47,8 +49,7 @@ def confirmation_required(how: str) -> dict[str, object]:
         "reason": "confirmation_required",
         "how": how,
         "message": (
-            "Write not performed — it was not confirmed. Approve it through your "
-            "client's confirmation prompt (MCP elicitation), or call again with "
-            "confirm=True to explicitly authorize it."
+            "Write not performed. Do not retry without fresh user approval. "
+            "Use an MCP client with elicitation support to approve the change."
         ),
     }

@@ -10,12 +10,11 @@ Requires CLOVER_SANDBOX=true (it performs one guarded create on the sandbox).
 """
 
 import asyncio
-import os
 
 from fastmcp import Client
 from fastmcp.client.elicitation import ElicitResult
 
-from clover_mcp.server import mcp
+from clover_mcp.server import _get_config, mcp
 
 CANNED = "VALIDATION-NARRATIVE: sales look flat; top seller is the test latte."
 elicit_log: list[str] = []
@@ -35,7 +34,9 @@ def make_elicit_handler(action: str):
 
 
 async def main() -> None:
-    assert os.getenv("CLOVER_SANDBOX", "").lower() in ("1", "true", "yes"), "sandbox only"
+    config = _get_config()
+    if not config.sandbox or config.multi_merchant:
+        raise SystemExit("Validation requires a single sandbox merchant.")
     ok = True
 
     # 1) SAMPLING — summarize_sales should return the model's narrative.

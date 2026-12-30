@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from clover_mcp.client import CloverClient
+from clover_mcp.client import CloverClient, page_elements
 from clover_mcp.confirm import confirm_write, confirmation_required
 from clover_mcp.shaping import project, shape_customer
+from clover_mcp.validation import validate_id, validate_page
 
 if TYPE_CHECKING:
     from fastmcp import Context
@@ -41,6 +42,7 @@ async def search_customers(
 
     Requires CUSTOMERS_R permission.
     """
+    validate_page(limit)
     params: dict[str, Any] = {
         "limit": limit,
         "expand": _EXPAND_DEFAULT,
@@ -54,7 +56,7 @@ async def search_customers(
         params["filter"] = f"fullName={query}"
 
     body = await client.get("/customers", **params)
-    elements: list[dict[str, Any]] = body.get("elements", [])
+    elements = page_elements(body)
     return {
         "customers": project([shape_customer(el) for el in elements], fields),
         "count": len(elements),
@@ -71,6 +73,9 @@ async def create_customer(
     marketing_allowed: bool | None = None,
     confirm_duplicate: bool = False,
     dry_run: bool = False,
+    *,
+    ctx: Context | None = None,
+    confirm: bool = False,
 ) -> dict[str, Any]:
     """Modifies merchant data. Create a new customer record in Clover.
 
@@ -90,7 +95,18 @@ async def create_customer(
 
     Requires CUSTOMERS_R (for duplicate check) and CUSTOMERS_W (for the write).
     """
-    # --- Build request body ------------------------------------------------
+    client.check_write_allowed("POST", "/customers", dry_run=dry_run)
+    if not first_name.strip() or not last_name.strip():
+        raise ValueError("first_name and last_name must not be empty")
+    if email is not None:
+        email = email.strip()
+        if not email:
+            raise ValueError("email must not be empty")
+    if phone is not None:
+        phone = phone.strip()
+        if not phone:
+            raise ValueError("phone must not be empty")
+
     body: dict[str, Any] = {
         "firstName": first_name,
         "lastName": last_name,
@@ -106,31 +122,42 @@ async def create_customer(
     if dry_run:
         return {"dry_run": True, "would_post": body}
 
-    # --- Duplicate check ---------------------------------------------------
-    if not confirm_duplicate and (email or phone):
-        search_result = await search_customers(
-            client,
-            email=email if email else None,
-            phone=phone if (phone and not email) else None,
-        )
-        if search_result["count"] > 0:
-            existing = search_result["customers"][0]
-            return {
-                "created": False,
-                "reason": "duplicate",
-                "message": (
-                    "A customer with the same email or phone already exists. "
-                    "Pass confirm_duplicate=True to create anyway."
-                ),
-                "existing_customer": existing,
-            }
-
-    # --- POST (never retried — non-idempotent) -----------------------------
-    raw = await client.post(
-        "/customers",
-        json=body,
-        expand=_EXPAND_DEFAULT,
+    duplicate_note = " Skip the duplicate check." if confirm_duplicate else ""
+    approved, how = await confirm_write(
+        client,
+        ctx,
+        f"Create customer with these details: {body!r}?{duplicate_note}",
+        confirm=confirm,
     )
+    if not approved:
+        return confirmation_required(how)
+
+    # Serialize each local check-and-create. Clover accepts one filter per
+    # customer lookup, so a miss by email must not suppress the phone check.
+    async with client.write_lock:
+        if not confirm_duplicate:
+            for field, value in (("email", email), ("phone", phone)):
+                if not value:
+                    continue
+                match = await search_customers(
+                    client,
+                    limit=1,
+                    email=value if field == "email" else None,
+                    phone=value if field == "phone" else None,
+                )
+                if match["count"]:
+                    return {
+                        "created": False,
+                        "reason": "duplicate",
+                        "matched_by": field,
+                        "message": (
+                            "A customer with this email or phone already exists. "
+                            "Only use confirm_duplicate=True if the user wants another record."
+                        ),
+                        "existing_customer": match["customers"][0],
+                    }
+
+        raw = await client.post("/customers", json=body, expand=_EXPAND_DEFAULT)
     return {"created": True, "customer": shape_customer(raw)}
 
 
@@ -153,8 +180,8 @@ async def update_customer(
 
     Requires CUSTOMERS_W. Card data is never returned.
     """
-    if not customer_id or not customer_id.strip():
-        raise ValueError("customer_id must not be empty")
+    validate_id(customer_id, "customer_id")
+    client.check_write_allowed("POST", f"/customers/{customer_id}", dry_run=dry_run)
 
     body: dict[str, Any] = {}
     if first_name is not None:
@@ -171,7 +198,7 @@ async def update_customer(
         return {"ok": True, "dry_run": True, "would_post_path": path, "would_post_body": body}
 
     approved, how = await confirm_write(
-        ctx, f"Update customer {customer_id}: {body}?", confirm=confirm
+        client, ctx, f"Update customer {customer_id}: {body}?", confirm=confirm
     )
     if not approved:
         return confirmation_required(how)
@@ -184,6 +211,8 @@ async def get_customer(
     client: CloverClient,
     customer_id: str,
     include: list[str] | None = None,
+    *,
+    include_contacts: bool = True,
 ) -> dict[str, Any]:
     """Return a single customer record by ID.
 
@@ -195,15 +224,13 @@ async def get_customer(
 
     Requires CUSTOMERS_R permission.
     """
-    # Build expand param: always include contact fields; optionally more
-    expand_parts = ["emailAddresses", "phoneNumbers"]
+    validate_id(customer_id, "customer_id")
+    expand_parts = ["emailAddresses", "phoneNumbers"] if include_contacts else []
     allowed_extras = {"addresses", "orders"}
     for field in include or []:
         if field in allowed_extras:
             expand_parts.append(field)
 
-    raw = await client.get(
-        f"/customers/{customer_id}",
-        expand=",".join(expand_parts),
-    )
+    params = {"expand": ",".join(expand_parts)} if expand_parts else {}
+    raw = await client.get(f"/customers/{customer_id}", **params)
     return shape_customer(raw, include=include)
